@@ -1,0 +1,3 @@
+MDS.Rewired	Rewired.Utils.ExternalTools	GetPlatformInitializer	Rewired Windows input; null makes Rewired use Unity input
+Unity.Addressables	UnityEngine.AddressableAssets.Utility.SerializationUtilities	WriteObjectToByteList	call to System.Type::get_GUID() has no intrinsic mapping yet
+Unity.RenderPipelines.Universal.Runtime	UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset	OnValidate	call to System.Exception::get_Data() has no intrinsic mapping yet

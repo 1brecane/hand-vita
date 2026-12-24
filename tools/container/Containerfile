@@ -1,0 +1,4 @@
+# Build environment for hand-vita: host tools only, the game and VitaSDK are mounted at run time.
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y --setopt=install_weak_deps=False install gcc gcc-c++ cmake ninja-build mono-devel git python3 \
+    libicu openssl-libs zlib-devel diffutils findutils which procps-ng && dnf clean all

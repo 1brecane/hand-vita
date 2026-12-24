@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y install vkd3d-compiler glslang && dnf clean all

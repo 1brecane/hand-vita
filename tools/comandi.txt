@@ -1,0 +1,24 @@
+# In the first room: one key after the other, 55 frames apart from 1660: Mouse0 Mouse1 Mouse2 LeftShift J K L E F Q R I U O
+frame 120 tap Escape 6
+frame 300 tap Escape 6
+frame 480 tap Escape 6
+frame 800 tap Return 6
+frame 1000 tap Space 6
+frame 1200 tap Space 6
+frame 1660 mousedown 0
+frame 1666 mouseup 0
+frame 1715 mousedown 1
+frame 1721 mouseup 1
+frame 1770 mousedown 2
+frame 1776 mouseup 2
+frame 1825 tap LeftShift 6
+frame 1880 tap J 6
+frame 1935 tap K 6
+frame 1990 tap L 6
+frame 2045 tap E 6
+frame 2100 tap F 6
+frame 2155 tap Q 6
+frame 2210 tap R 6
+frame 2265 tap I 6
+frame 2320 tap U 6
+frame 2375 tap O 6

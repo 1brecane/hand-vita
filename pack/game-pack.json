@@ -1,0 +1,498 @@
+{
+ "format": 1,
+ "name": "hand",
+ "game": {
+  "scripting": "mono",
+  "install": "/game",
+  "managed_dir": "HaveaNiceDeath_Data/Managed",
+  "builds": [
+   {
+    "name": "Steam build 20286098",
+    "files": {
+     "HaveaNiceDeath_Data/Managed/Assembly-CSharp-firstpass.dll": "5f4711773be2d95d28a60f50d66ae38b989fc8f52e4469aefd28d51e7c71079f",
+     "HaveaNiceDeath_Data/Managed/Assembly-CSharp.dll": "74b67ba3f82f5cb5c126707a0e430c086e5d5ce04bdc8757ee847798fa2595fe",
+     "HaveaNiceDeath_Data/Managed/Cinemachine.dll": "c2332e52730c8a0733a8484882684f10164a5ddd172c7846a4bcf564fc87bb6d",
+     "HaveaNiceDeath_Data/Managed/FMODUnity.dll": "00cfc6c17811f022e5e33c6e7d05b219ff28df1cff929c3397037a4dc372e9cc",
+     "HaveaNiceDeath_Data/Managed/FMODUnityResonance.dll": "afdb2afbe6e7a926e713fa985baff4b7b852c8c95645e77fd23a3b0245c53266",
+     "HaveaNiceDeath_Data/Managed/Facepunch.Steamworks.Win32.dll": "b8c8e60af7e266490f31efd6c6e3498520c02b6bc9b97d87adcb922b20aecabf",
+     "HaveaNiceDeath_Data/Managed/I2Localization.dll": "a71ada32e0247b807d3836e693fa5d69f3c27a2bae5a9954450eaea2c4a3e865",
+     "HaveaNiceDeath_Data/Managed/MDS.MagicDebug.dll": "a82efa8991017a80f4d89bd93d794a526ec80cbdc7cf8c4d847023464059244d",
+     "HaveaNiceDeath_Data/Managed/MDS.MagicRoomEditor.dll": "8d818b20ff333ca38b66a03b9757a5a56e40f93cca73e937a321e98e716adda1",
+     "HaveaNiceDeath_Data/Managed/MDS.MagicSound.dll": "dc9a9a990be3058049f5dd70e47dfbf280b009476a98faba686daaa3f8fca1a5",
+     "HaveaNiceDeath_Data/Managed/MDS.Octopus.Runtime.dll": "74f37eed738e80e79976a3b02c2b7852f13c68a566c150a69f64f4c46bbbc8bc",
+     "HaveaNiceDeath_Data/Managed/MDS.Rewired.dll": "b8ae3f626e895ba789317a33f681e154d0c7c6434d4ee110d738a9139f90d7c5",
+     "HaveaNiceDeath_Data/Managed/MDSMultiplatformBase.dll": "f2a64c5ba2f2be9a4c33dd75176c2dfffe1922f58daf6cc7ad94ea055445d652",
+     "HaveaNiceDeath_Data/Managed/MagicGameplay.dll": "6dfac7b32674ca129a87aa1519c0d4f0f732beaf8407249b5bce9ec2d65513b8",
+     "HaveaNiceDeath_Data/Managed/MagicGenerator.dll": "2ada160ed02b4fcf7bc2cd4323cba0ab2f5c6e83cbd0ce54e1dbd7462a2dc3bc",
+     "HaveaNiceDeath_Data/Managed/MagicLib.dll": "d5112b3b1ea2c064274cb1d070e55e7e95797d9aedd2d74af8553299485574ff",
+     "HaveaNiceDeath_Data/Managed/MagicLoading.dll": "6b9d1dbdc6bf50e7219e2b407f718c564984614740a6a92b55e3f120e032ffb3",
+     "HaveaNiceDeath_Data/Managed/MagicPlatformSteam.dll": "d760b9ba3813e6364400fbd7a75747cd51aefbbf96d4d35d9b4aa029dff3df3f",
+     "HaveaNiceDeath_Data/Managed/MagicUI.dll": "0336043a9d523b59f9bd333f3136ac6b189472e035d860970037084239a0cf22",
+     "HaveaNiceDeath_Data/Managed/MagicVisual.dll": "0f1e851f7391720f80f1a3a3ae8ee58525581385fb5d0e8d5e0d7c3854afdb73",
+     "HaveaNiceDeath_Data/Managed/Mono.Security.dll": "dde2bf7abbb7e992271bf569ab02e135a4e14427d23072bccd5a9d25cfa586be",
+     "HaveaNiceDeath_Data/Managed/Rewired_Core.dll": "d4e094c8f303b8012d75e64bbcf5182d454853bdc7f12f4a5e8d99bd6a7aa359",
+     "HaveaNiceDeath_Data/Managed/Rewired_Windows.dll": "86c02afd8d0944dc46612f519f1848f81894a863c9ebae82681e186438fe3d5c",
+     "HaveaNiceDeath_Data/Managed/Sirenix.OdinInspector.Attributes.dll": "ee92a43ba0c4132658a62d8103762dafd1d6535bdf8d1e6919b39c866a5463d9",
+     "HaveaNiceDeath_Data/Managed/Sirenix.Serialization.Config.dll": "9517fbfe4f2b94da26f8e1b6cee1558d490c41be506eb65ab476ba008ae9a681",
+     "HaveaNiceDeath_Data/Managed/Sirenix.Serialization.dll": "b364383e93e1587f14c495b3497cc081b301e4b349fb43c0f7b4bf7b37786d31",
+     "HaveaNiceDeath_Data/Managed/Sirenix.Utilities.dll": "178942889f55a63b40621dd447c8ecb462f6bea204b259a7c04e6e9e0ad2cf34",
+     "HaveaNiceDeath_Data/Managed/System.ComponentModel.Composition.dll": "45bf6ed2ed66ac1d0cf94aac88bfdeeaf5258b4384a120668adc73ecb8d09d65",
+     "HaveaNiceDeath_Data/Managed/System.Configuration.dll": "de22ea07a377b69900f62e96ca9e31e4dad65ec6af07077113a0afa424f8567e",
+     "HaveaNiceDeath_Data/Managed/System.Core.dll": "5725f4b3f9e28f8cf0b5a0b4b1438a20c26c00105c0a3d8ee8e9eb88e81b151d",
+     "HaveaNiceDeath_Data/Managed/System.Numerics.dll": "f18e10a8aeb620f113bbf82ecae508d8c2ff2c35d6ae2737b7fdc20c1d934da3",
+     "HaveaNiceDeath_Data/Managed/System.Runtime.Serialization.dll": "0a2bd97fc743ba6c1bdcb71158abeaa358dbaacb46a938ccccb67fecb98950ec",
+     "HaveaNiceDeath_Data/Managed/System.Runtime.dll": "e0a7334b7ba419aaab6bd3bb6992d693e689341a9178172c9bf99c2aa6a085bd",
+     "HaveaNiceDeath_Data/Managed/System.Security.dll": "701216716ca344351b19e3aa2cfabd166e485ecc78cc752d654590d98bc9f999",
+     "HaveaNiceDeath_Data/Managed/System.ServiceModel.Internals.dll": "5c65da80c776277f54721433a940976d4f29d8d24d788ce1b36d232c6d8ad2a3",
+     "HaveaNiceDeath_Data/Managed/System.Xml.Linq.dll": "52f6886c1d8a29603584de5aaec52f90da17153130014c9a3fc562e832914be8",
+     "HaveaNiceDeath_Data/Managed/System.Xml.dll": "c162f655c07a8ed1bdc59e4245f8ed3d5b13a1738f476be2585a6b6db92e6827",
+     "HaveaNiceDeath_Data/Managed/System.dll": "6d3fd943526e03b9f522cb978b2c27b7ba32c05387df7b69f5add031e1aec504",
+     "HaveaNiceDeath_Data/Managed/Unity.2D.Animation.Runtime.dll": "1dda51be1db45bc5bf2e61631c1d4f50b79ced1fe3743141143ab0b4b788da8d",
+     "HaveaNiceDeath_Data/Managed/Unity.2D.Common.Runtime.dll": "25d1f742c6f1d6a8bdc52ecee5469a891b618cb0504f8f0b3633cc3af567fde1",
+     "HaveaNiceDeath_Data/Managed/Unity.2D.IK.Runtime.dll": "20cf5bd8611016c77ca090a6e988ed77ef8f63f2b09f9e58d18eed104c83f866",
+     "HaveaNiceDeath_Data/Managed/Unity.2D.SpriteShape.Runtime.dll": "ae3e2400d1c2cd6430af0815817c8da021f908199b04efb8379553c15b2fc7e1",
+     "HaveaNiceDeath_Data/Managed/Unity.Addressables.dll": "c0373d23231b89b7d4e834baefcb92b8f3bc1244f99b915a9b8a83bb54b43fce",
+     "HaveaNiceDeath_Data/Managed/Unity.Analytics.DataPrivacy.dll": "4d085fb09f262bdd5f33eca79d7a16cb184102f07884e09b1e5595ea67fce530",
+     "HaveaNiceDeath_Data/Managed/Unity.Analytics.StandardEvents.dll": "dac3ee3e3cfb4b42ba276f4871d831e89ecea4acc893d8fe9b64d92503fd4eba",
+     "HaveaNiceDeath_Data/Managed/Unity.Analytics.Tracker.dll": "053f618172aaa43fa32a914b20a6a78cc5fbfc091d2f53b8b5fb9e72be93220d",
+     "HaveaNiceDeath_Data/Managed/Unity.Burst.Cecil.Mdb.dll": "fd24ca5793b6889ceda3adb25afce54a3fbbb5cb065f06ebcacf5f9c0b588e38",
+     "HaveaNiceDeath_Data/Managed/Unity.Burst.Cecil.Pdb.dll": "6f5f5354584235ff4304e76e3b687a0c10a668a4d760d509b439608f1e3175a0",
+     "HaveaNiceDeath_Data/Managed/Unity.Burst.Cecil.Rocks.dll": "bd90c0316c05968b203463a2981144e47b74fb1b98a07f14b630748f7ce14aa0",
+     "HaveaNiceDeath_Data/Managed/Unity.Burst.Cecil.dll": "b73a4e41d77d2705a97a5773507db195bc26ab3a8f85b661c36b1bd45354913a",
+     "HaveaNiceDeath_Data/Managed/Unity.Burst.Unsafe.dll": "9d9c1ff52411decbee5d9f0d1cd61ebeaa222077aa77a52101ea3debafae98e2",
+     "HaveaNiceDeath_Data/Managed/Unity.Burst.dll": "49faf50be81da00c479bf9500717addd455b52d035f3000355a74b808d873d0f",
+     "HaveaNiceDeath_Data/Managed/Unity.InternalAPIEngineBridge.001.dll": "01212a765082b6606b9680b14cf3e789791c88d9906bbdf342099ce5efaa42b5",
+     "HaveaNiceDeath_Data/Managed/Unity.MagicGPE.dll": "7d74c331cfdd654070383377cc9b5392b83493ea9ec0a4729d6ad14e706400a8",
+     "HaveaNiceDeath_Data/Managed/Unity.Mathematics.dll": "8a619b8828f0d2d5b296ec22646b8e7df9b7d07b507a9482c36b39f8759ed919",
+     "HaveaNiceDeath_Data/Managed/Unity.Recorder.Base.dll": "d6413d96aa27c0c6210f42cd3f3b99459e612979465efb51862d9026935f8fe5",
+     "HaveaNiceDeath_Data/Managed/Unity.Recorder.dll": "1a7b6f17610907fc912e1728a479dba0219bab43493bc8051e06129aeee2b7bd",
+     "HaveaNiceDeath_Data/Managed/Unity.RenderPipeline.Universal.ShaderLibrary.dll": "44e2cd08203fb2547e9e075e76662024dc7793d63ebd7716484a2d3ff8e33355",
+     "HaveaNiceDeath_Data/Managed/Unity.RenderPipelines.Core.Runtime.dll": "d951e09fe6d83bb7270a2489db879a4214ee70778749d86dd565ab12e27646fd",
+     "HaveaNiceDeath_Data/Managed/Unity.RenderPipelines.Core.ShaderLibrary.dll": "5b294d36e240cd37e8acfa1d487fbf10cfa774a38cd0384d9a849a72ef62aabe",
+     "HaveaNiceDeath_Data/Managed/Unity.RenderPipelines.ShaderGraph.ShaderGraphLibrary.dll": "814068010792d0c0c25b28fbe689eaa844a36d02410b639003df8266f0b622e5",
+     "HaveaNiceDeath_Data/Managed/Unity.RenderPipelines.Universal.Runtime.dll": "eda201aeec3b5f03abf07518c43aeb489d2760879ed9bdf70dccf7c9a14c9515",
+     "HaveaNiceDeath_Data/Managed/Unity.RenderPipelines.Universal.Shaders.dll": "7de212502620c221f64c28afa747fea9ce509b0d9fe61c8900c43a2ecefd87a6",
+     "HaveaNiceDeath_Data/Managed/Unity.ResourceManager.dll": "63cd6d6a1bdf7948352682d40d443a4c88b556b32fe304b844d66a153acd86ba",
+     "HaveaNiceDeath_Data/Managed/Unity.ScriptableBuildPipeline.dll": "f2c07f4ac17f7e2f3c52f7d03327e3ca4795e2bdb71a47a250ffd4ee1a7f490e",
+     "HaveaNiceDeath_Data/Managed/Unity.TextMeshPro.dll": "88477168769e8de9c247463304e7b9cee2949dddb6f8da8382292624e6ca457c",
+     "HaveaNiceDeath_Data/Managed/Unity.Timeline.dll": "9ad5b2a83e2f57173901980721d845723af81ea5a492f852c2b5f5e455ccd73f",
+     "HaveaNiceDeath_Data/Managed/Unity.VisualEffectGraph.Runtime.dll": "5646e8b7d99f227cb2f3d7e05e4bafb6a5daaf2e32ea3f7fac210983799a53d7",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.AIModule.dll": "c02619643a53e1d1627f27bbb526e58977e75a32f3fd67a0560e97268684c056",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ARModule.dll": "50f0ca50929cb4bfc5c7665e89859fcfeeb5bdb201ad4d6ca0c1ce7378435b82",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.AccessibilityModule.dll": "b990a349679d17cc5f8e021d9e6ba37e41eac946162ff12f636d13a1c1aadecd",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.AndroidJNIModule.dll": "bd9e26836907627fc96a2449604ecc7db3d334ccfe93fbe8c12b099708cff8ca",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.AnimationModule.dll": "0c8f232c77bffbc62156e6dde232f43d727d7e3c8358142e001fc2b606464a11",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.AssetBundleModule.dll": "ffb12984579cd3735420a2bc542833a7f92850e9a6185262822ebad0ece07335",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.AudioModule.dll": "1ed8bdc8bbbe8fdc73fe9f0f354f581d59d037d5a69c32e206201397d45d1303",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ClothModule.dll": "29ccaddb0ca2ad650dca137193ad395229dd5a0e3966e86a9567b65f4c915cb3",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ClusterInputModule.dll": "e2e4d462d998ab91eebf6bdd9ccb970aabef2e5dc6d353845c4cfaad75adee20",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ClusterRendererModule.dll": "7b25bc1ce44ceca61ad5a9618d477099dc3fcce3b357e19deab2fa9ad4a90686",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.CoreModule.dll": "8c8875a5477053377d62b40fd58f3b5f76b6e7b45b18a26374a4e6cb697cc4eb",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.CrashReportingModule.dll": "cf6a2da81f30958e7584e9b34e156baf9f3cd58c1ab2bcaf23e991451dbf9b21",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.DSPGraphModule.dll": "51768e1036db3b0a14b893eeeadd4fba6d79790e07d91dfe7bbab823c8ec9980",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.DirectorModule.dll": "9d0ac9823eebe8db4b6ac9e71e298984b911a4a3b3a2742efc3525c8424c7ace",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.GIModule.dll": "d3d3b1ddcdd45ada43309246adbe5ec012972c808b3e4a1e1f52d053247e20da",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.GameCenterModule.dll": "237e8d53b304dda8b5dbadaa892831660319b460360cdd2b615b6fec6697156e",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.GridModule.dll": "2cb354a06b60334eb59398c85f761362669bc6ea6c891431b8de95766d7c850b",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.HotReloadModule.dll": "d8be1e2a6a5e60258792bddd8dcb7054b86777855360933d3b3777c3681dbb0e",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.IMGUIModule.dll": "0af9ae5190e54c5c05a764f4bdc0040043e6ac6450c37e17e2f3cdaaba8df463",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ImageConversionModule.dll": "07bf2ed3a058b3ae5825fc45e011df7d15f82047ee8ce44663428e4ecdc65bcb",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.InputLegacyModule.dll": "a2e7e34014633d648fcedb4229af9a01d0d678ed6c760e576267a03cf5d09a02",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.InputModule.dll": "c003dd1be4ea5ffbc1b053e780b1fb702d787ecaa650eda323023dd5744f5c76",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.JSONSerializeModule.dll": "f93ecfca0bf23690a2298590b466aff79e0830acfee9700f27bc8cfd30457cba",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.LocalizationModule.dll": "a46e477edfb1261001e2f463e5384e971110e5f65b985b91c46d028455705eea",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.NVIDIAModule.dll": "9f872559f183a1965ef2045b1d65274fbacfce66242bfa51ab46ee3a28a00a5a",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ParticleSystemModule.dll": "29ee9da97566600167b04c50587c6a41e32d401ee6233f4564691afec69832d6",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.PerformanceReportingModule.dll": "fd7dd09f7181c61cd376de788733601c407446c3e2094a56c1126bf9a51b5d07",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.Physics2DModule.dll": "e4c623e5d206daefdd79f1ab34e439b48d02f77885a53cbce84d9a7f9f89c762",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.PhysicsModule.dll": "a9dcdd2b3ade83396b7b6b195ac8d11ba0b0d3ab3d7c25cdc2122864abe596c2",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ProfilerModule.dll": "dd7bbd11a29f04278357e5460aca3e866e4b043d250efe3ad438fd650f4f8da9",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.RuntimeInitializeOnLoadManagerInitializerModule.dll": "762276b5dcf064842ed43ab2243f7ba2fbf21db9ab0cfbe7b272598dd13d4023",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.ScreenCaptureModule.dll": "df740c11f364c249212e7655407554f896f70f1635cf6479717a482c280287cb",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.SharedInternalsModule.dll": "a48fcdaebc1404de6409b3a444e2594d5fdaedf8156c461bac30fbe53e2fe44c",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.SpriteMaskModule.dll": "a11a986ff539e00e75fbe14fc78bc1bbfaa0568e1f1c6f3f3110bc88917f98ee",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.SpriteShapeModule.dll": "cf18347ba9a9c1e7d521ab68e54b8798f7e98acd7696b6c2f9604156d5461d42",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.StreamingModule.dll": "944aa61a8ab77d95023f735f88b2a54d3eb8c42519d1416a0fb5e6a40be08470",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.SubstanceModule.dll": "fc1ec1851b8f62e9f8e5c115490063bc401de11a4a3f1f129c9ca469186ee253",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.SubsystemsModule.dll": "fad075cc048d26dc9603175295e26dafaf91c796bc475e4c3639c3138e89a0a3",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TLSModule.dll": "847e77bbc0bb592fd37ae2ad2e77b249ed0a5d682651d975e14a80b09794bb4f",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TerrainModule.dll": "fa46efbc738ffba4cead054ccf3bb85003542cb3d619174b43ae58a8c1844b93",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TerrainPhysicsModule.dll": "ef472d398265badd76bd44840b632eb4cddf66eb183d250ca3d3564f04effa81",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TextCoreFontEngineModule.dll": "32edd14b2a8098a1ada798ca5a25311b3d99cb0035a1617fd03276b19a5b1a87",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TextCoreTextEngineModule.dll": "c30bda3d35685b1c6d5e6abb4493012ef5d1575c0a0b1c0fb51bc5f5f82c6478",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TextRenderingModule.dll": "789f10c9282395d6c456f9171de122c5722dcb77cafe9070184adc45ddf3e2b1",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.TilemapModule.dll": "66efbbabfd69e1366859b1c0dac0030e20d778dcd6e059c71ddcfca1a8d6fec3",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UI.dll": "dd441223ebdff892e16d89f6056d8098ba09faf09f0e257c3425456003816361",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UIElementsModule.dll": "e742d3018541542d4401e60d6cd84719f0da1f50977352f881840dcb82332bf5",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UIElementsNativeModule.dll": "2a0b81115c372503dc0ea7a04ea15128a995c781dc92b1baa8a26e870eff0a20",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UIModule.dll": "e9259a566d92fc87ee08022fc0a97a23154b3df02d290fe856e2a44103dd11cc",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UNETModule.dll": "7ca8b01c328df7dc5b38a3206d21b24348d54ee8e3124910b9975b2a63722ab9",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UmbraModule.dll": "dfa89db81cfab25648ec7fdfb488f3f7ddc9c13db09ef56299e22e3f0b576578",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityAnalyticsCommonModule.dll": "eca342ca455641353c3c1b7584943394d3203619572d2d04e01f7802b447e931",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityAnalyticsModule.dll": "e13c4fb79fafe5bcf6864328f6843139c6315242d9e0b306dbf8aa0659e02076",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityConnectModule.dll": "b97a60b8ca7872f458dbd115a0d9a69f5413e5fc20b5632030d8a3198d646a15",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityCurlModule.dll": "93f4efeea9675d6e4fc7bdd6f97e9c4f6bc352c9d58f03116680d97b7296d7d2",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityTestProtocolModule.dll": "4dd9411efffb8dc3186389d8ec52311abb14f0a0132ab38aead9330a50e355ff",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityWebRequestAssetBundleModule.dll": "48bac60180636e961bcce0c554c2099b632ca6b6a7d0f5fe01a47c01fdc5043d",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityWebRequestAudioModule.dll": "eb26d6b8f61fb8355bfaf8e16ab684836fdcaa635d4013982f93f69302e9b23d",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityWebRequestModule.dll": "267a2c35b959252a90caa045a62bd3d8981177386b7f1c4f6db36ee4d55c78cf",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityWebRequestTextureModule.dll": "8c2d11a55f30615533be05d448bb60e0d5910a28533cf6057e420d3a416315fd",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.UnityWebRequestWWWModule.dll": "f0b4c20ec3c8881e383d613dad2d4d681b231ab3c2329e937034ad5b88c2a904",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.VFXModule.dll": "38bb9e64def57d23f44bf5ad9e33a1fc2717469766f1f87111454d292a8f57e9",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.VRModule.dll": "d5a656672918de4b2574a60c8f9bff999138790ef162a55c7873131c82e36c5b",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.VehiclesModule.dll": "14795bf6f627c4380c81daccdeedf78541a4934de07a9529ae71c5c2a9aa40e0",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.VideoModule.dll": "490e1176469a1990c79fe261fe7bfebb4086d31c9452bad607253cdebb7a3a9d",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.VirtualTexturingModule.dll": "8df2cea141b340d59ac2959450f0fd1fbcbc7ee11bf41ba8c75456980e451cc5",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.WindModule.dll": "d576ed7c3a23aed333a956172e01057a6f91a8fc39f5c26f7d3e767744ddd32b",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.XRModule.dll": "0ccf8e18579dc81476f213d797e308112a318583b644e9860f1511145220dfbb",
+     "HaveaNiceDeath_Data/Managed/UnityEngine.dll": "6c6bf2bebce5f50437ca62e8b680c8a95f53d293d003f2417a39c7c02d5acb7c",
+     "HaveaNiceDeath_Data/Managed/VFXGraph.OutputEventHandlers.dll": "435444f0e607f69f6c9dcfabb42294f35478d4a4a8758e68f59ed55686129904",
+     "HaveaNiceDeath_Data/Managed/mscorlib.dll": "f03099c92462a53110c1bd8d6dee87ab5c2d7fd02fad128f0a0b937c5f71be9c"
+    }
+   }
+  ]
+ },
+ "toolchain": {
+  "cecil": "../work/ext/cecil/x/lib/net40/Mono.Cecil.dll"
+ },
+ "pass_sources": [
+  "passes/*.cs",
+  "shared/*.cs"
+ ],
+ "assemblies": [
+  {
+   "name": "HandCompat",
+   "replacement": {
+    "sources": [
+     "compat/*.cs",
+     "shared/*.cs"
+    ],
+    "new_assembly": true,
+    "references": [
+     "mscorlib.dll",
+     "System.dll",
+     "System.Core.dll",
+     "UnityEngine.CoreModule.dll",
+     "Sirenix.Serialization.dll",
+     "Unity.ResourceManager.dll"
+    ]
+   }
+  },
+  {
+   "name": "UnityEngine.UI",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.InternalAPIEngineBridge.001",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.TextMeshPro",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.Mathematics",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.Burst",
+   "passes": [
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "Unity.Burst.Unsafe",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.Timeline",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Cinemachine",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.RenderPipelines.Core.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "Unity.RenderPipelines.Universal.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.VisualEffectGraph.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "VFXGraph.OutputEventHandlers",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.ResourceManager",
+   "passes": [
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "Unity.Addressables",
+   "passes": [
+    "AddressablesAot",
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "Unity.2D.Common.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.2D.Animation.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.2D.IK.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.2D.SpriteShape.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Sirenix.OdinInspector.Attributes",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Sirenix.Serialization.Config",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Sirenix.Serialization",
+   "passes": [
+    "OdinAot",
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "FMODUnity",
+   "passes": [
+    "NativeStubs",
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "FMODUnityResonance",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Rewired_Core",
+   "passes": [
+    "NativeStubs",
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "MDS.Rewired",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "I2Localization",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MDSMultiplatformBase",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicPlatformSteam",
+   "replacement": {
+    "sources": [
+     "platform/*.cs"
+    ],
+    "bound_by": [
+     "Assembly-CSharp"
+    ],
+    "references": [
+     "mscorlib.dll",
+     "System.dll",
+     "System.Core.dll",
+     "UnityEngine.CoreModule.dll",
+     "UnityEngine.JSONSerializeModule.dll",
+     "MDSMultiplatformBase.dll",
+     "MagicLib.dll"
+    ]
+   }
+  },
+  {
+   "name": "MDS.Octopus.Runtime",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicLib",
+   "passes": [
+    "NativeStubs",
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicVisual",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicUI",
+   "passes": [
+    "NativeStubs",
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicLoading",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicGenerator",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Unity.MagicGPE",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MDS.MagicSound",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MDS.MagicDebug",
+   "passes": [
+    "DebugServerOut",
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MDS.MagicRoomEditor",
+   "passes": [
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "MagicGameplay",
+   "passes": [
+    "BurstOff",
+    "ListedStubs",
+    "RuntimeTypes"
+   ]
+  },
+  {
+   "name": "Assembly-CSharp-firstpass",
+   "passes": [
+    "NativeStubs",
+    "BurstOff",
+    "ListedStubs"
+   ]
+  },
+  {
+   "name": "Assembly-CSharp",
+   "passes": [
+    "SteamOut",
+    "BurstOff",
+    "ListedStubs"
+   ]
+  }
+ ]
+}

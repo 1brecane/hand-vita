@@ -1,0 +1,12 @@
+frame 120 tap Escape 6
+frame 300 tap Escape 6
+frame 480 tap Escape 6
+frame 800 tap Return 6
+frame 1000 tap Space 6
+frame 1200 tap Space 6
+frame 1650 down D
+frame 1710 up D
+frame 1760 down Space
+frame 1775 up Space
+frame 1840 down A
+frame 1880 up A

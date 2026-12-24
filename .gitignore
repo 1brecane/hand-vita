@@ -1,0 +1,26 @@
+# mai file del gioco o derivati
+work/
+builds/
+artifacts/
+# cache: contengono codice del gioco compilato e chiavi locali
+.cache/
+.dotnet/
+.local/
+bin/
+obj/
+*.dll
+*.exe
+*.so
+*.o
+*.pfx
+*.bundle
+*.assets
+*.resS
+*.bank
+*.vpk
+*.velf
+*.elf
+*.gd
+*.psp2dmp
+*.dxbc
+*.png

@@ -1,0 +1,7 @@
+# The build environment plus what headless rendering needs: DXVK-native and Mesa's software Vulkan (docs/linux.md).
+FROM hand-vita-build
+RUN dnf -y --setopt=install_weak_deps=False install meson glslang mesa-vulkan-drivers vulkan-loader vulkan-loader-devel vulkan-headers \
+    SDL2-devel sdl2-compat-devel xorg-x11-server-Xvfb xorg-x11-xauth ImageMagick --skip-unavailable && dnf clean all
+RUN git clone -q --depth 1 --branch v2.6.1 --recurse-submodules --shallow-submodules https://github.com/doitsujin/dxvk.git /tmp/dxvk-src \
+ && meson setup /tmp/dxvk-build /tmp/dxvk-src --buildtype=release --prefix=/opt/dxvk-native -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false -Denable_d3d11=true -Denable_dxgi=true \
+ && ninja -j 6 -C /tmp/dxvk-build install && rm -rf /tmp/dxvk-src /tmp/dxvk-build

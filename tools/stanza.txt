@@ -1,0 +1,12 @@
+# From the start to the first room, then tries to walk. For RADICAL_FIXED_DT=0.0166667 (60 frames a second of game time).
+frame 120 tap Escape 6
+frame 300 tap Escape 6
+frame 480 tap Escape 6
+frame 800 tap Return 6
+frame 1000 tap Space 6
+frame 1200 tap Space 6
+frame 2100 down D
+frame 2100 down RightArrow
+frame 2220 up D
+frame 2220 up RightArrow
+frame 2300 tap Space 10

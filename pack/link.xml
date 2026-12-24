@@ -1,0 +1,36 @@
+<!-- Collections Odin makes from a System.Type (HandOdin.cs), in every instantiation the game has. -->
+<linker>
+  <assembly fullname="System.Private.CoreLib">
+    <type fullname="System.Collections.Generic.List`1">
+      <method name=".ctor" />
+    </type>
+    <type fullname="System.Collections.Generic.Dictionary`2">
+      <method name=".ctor" />
+    </type>
+    <type fullname="System.Collections.Generic.HashSet`1">
+      <method name=".ctor" />
+      <method name="Add" />
+    </type>
+    <type fullname="System.Collections.Generic.Queue`1">
+      <method name=".ctor" />
+      <method name="Enqueue" />
+    </type>
+    <type fullname="System.Collections.Generic.KeyValuePair`2">
+      <method name=".ctor" />
+    </type>
+  </assembly>
+  <assembly fullname="System.Collections">
+    <type fullname="System.Collections.Generic.Stack`1">
+      <method name=".ctor" />
+      <method name="Push" />
+    </type>
+  </assembly>
+  <!-- Odin reads this field of every SerializedMonoBehaviour by reflection, which boxes it. -->
+  <assembly fullname="Sirenix.Serialization">
+    <type fullname="Sirenix.Serialization.SerializationData" preserve="all" />
+  </assembly>
+  <!-- Radical raises beginFrameRendering / endFrameRendering: it finds these events' fields by name. -->
+  <assembly fullname="UnityEngine.CoreModule">
+    <type fullname="UnityEngine.Rendering.RenderPipelineManager" preserve="nothing" />
+  </assembly>
+</linker>

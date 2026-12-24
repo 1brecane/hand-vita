@@ -1,0 +1,22 @@
+# la passeggiata di cammina.txt solo col controller, come lo presenta la Vita (RADICAL_VITA_PAD=xbox)
+frame -1 connect joystick1 "Controller (XBOX One For Windows)"
+frame 120 button joystick1 7 down
+frame 126 button joystick1 7 up
+frame 300 button joystick1 0 down
+frame 306 button joystick1 0 up
+frame 480 button joystick1 0 down
+frame 486 button joystick1 0 up
+frame 620 axis joystick1 6 -1
+frame 626 axis joystick1 6 0
+frame 680 axis joystick1 6 1
+frame 686 axis joystick1 6 0
+frame 800 button joystick1 0 down
+frame 806 button joystick1 0 up
+frame 1000 button joystick1 0 down
+frame 1006 button joystick1 0 up
+frame 1200 button joystick1 0 down
+frame 1206 button joystick1 0 up
+frame 1650 axis joystick1 0 1
+frame 1710 axis joystick1 0 0
+frame 1840 axis joystick1 0 -1
+frame 1880 axis joystick1 0 0

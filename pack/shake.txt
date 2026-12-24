@@ -1,0 +1,18 @@
+# Libraries whose code is kept only where something reaches it (tools/build.sh).
+Unity.Mathematics
+Unity.Burst
+Unity.Burst.Unsafe
+Rewired_Core
+Unity.RenderPipelines.Universal.Runtime
+Unity.RenderPipelines.Core.Runtime
+Unity.2D.SpriteShape.Runtime
+Unity.2D.Animation.Runtime
+Unity.2D.Common.Runtime
+Unity.2D.IK.Runtime
+Unity.VisualEffectGraph.Runtime
+VFXGraph.OutputEventHandlers
+Sirenix.OdinInspector.Attributes
+MDS.MagicRoomEditor
+MDS.MagicDebug
+FMODUnityResonance
+Unity.InternalAPIEngineBridge.001
