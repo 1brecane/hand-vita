@@ -9,6 +9,12 @@ export RADICAL_SCENE_PREWARM=0 RADICAL_FIXED_DISPLAY=960x544 RADICAL_TEXTURE_SUB
 timeout ${LIMITE:-110} tools/gioca.sh --work prova-salva --frames "${FRAMES:-1900}" | cut -c1-120; cp work/play/log.txt "$P/log.txt"
 grep -aE '^E .*(Serializ|[Ss]ave|metadata)' "$P/log.txt" | cut -c1-260 | sort | uniq -c
 python3 -I -c "
-import json,glob
+import json,glob,struct
+def blocks(b):
+    if b[:4]!=b'HDS1': return [(e.get('dataType'),len(e.get('data') or [])) for e in json.loads(b)['dataArray']]
+    p=12; out=[]
+    for _ in range(struct.unpack_from('<i',b,8)[0]):
+        n=b[p]; t=b[p+1:p+1+n].decode(); p+=1+n; k=struct.unpack_from('<i',b,p)[0]; p+=4+k; out.append((t,k))
+    assert b[p:]==b'HDS1'; return out
 for f in glob.glob('$P/sandbox/*/*/*.gd'):
-    print(f.split('/')[-1]); [print(' ',i,e.get('dataType'),len(e.get('data') or [])) for i,e in enumerate(json.load(open(f))['dataArray'])]"
+    print(f.split('/')[-1]); [print(' ',i,*e) for i,e in enumerate(blocks(open(f,'rb').read()))]"

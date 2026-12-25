@@ -161,7 +161,7 @@ index 41a2c1f..25bebbf 100644
  // Supply the whole sbrk object so crt0 doesn't reserve a second, fixed heap. There is no
  // contiguous program break across independent blocks.
 diff --git a/hosts/vita/heap.h b/hosts/vita/heap.h
-index 01b668d..37df1f6 100644
+index 01b668d..5226362 100644
 --- a/hosts/vita/heap.h
 +++ b/hosts/vita/heap.h
 @@ -13,7 +13,11 @@
@@ -177,7 +177,7 @@ index 01b668d..37df1f6 100644
  
  template<class Backend>
  class Heap {
-@@ -39,9 +43,18 @@ class Heap {
+@@ -39,9 +43,19 @@ class Heap {
      }
  
      Region* acquire(size_t bytes, Region*& list) {
@@ -186,19 +186,20 @@ index 01b668d..37df1f6 100644
 -        void* base = Backend::acquire(bytes, uid);
 +        void* base = bytes > growth_room() ? nullptr : Backend::acquire(bytes, uid);
 +        if (!base) base = Backend::acquire_spare(bytes, uid);  // memory nothing else uses, once the rest is gone
-+        if (!base && use_reserve.load(std::memory_order_relaxed) && bytes + MiB <= Backend::available()) {
-+            base = Backend::acquire(bytes, uid);
-+            if (base) use_reserve.store(false, std::memory_order_relaxed);
-+        }
-+        // Video memory is slow to read and has no exclusive access: for one big buffer, when nothing else is left.
++        // Video memory is slow to read and has no exclusive access: only for one big buffer, once the rest is gone. Before
++        // the reserve, which the GC heap grows from too and can't replace with video memory.
 +        if (!base && &list == &large && use_reserve.load(std::memory_order_relaxed)) {
 +            base = Backend::acquire_video(bytes, uid);
++            if (base) use_reserve.store(false, std::memory_order_relaxed);
++        }
++        if (!base && use_reserve.load(std::memory_order_relaxed) && bytes + MiB <= Backend::available()) {
++            base = Backend::acquire(bytes, uid);
 +            if (base) use_reserve.store(false, std::memory_order_relaxed);
 +        }
          if (!base) return nullptr;
          list = new (base) Region{list, bytes, uid, nullptr};
          const size_t total = committed() + bytes;
-@@ -90,6 +103,9 @@ public:
+@@ -90,6 +104,9 @@ public:
      size_t live() const { return used.load(std::memory_order_relaxed); }
      size_t high_water() const { return peak.load(std::memory_order_relaxed); }
  
@@ -5440,7 +5441,7 @@ index d9614e4..a0b7630 100644
              if (f->object_class_id(info) != serialize::unity::Shader::kClassId) continue;
              serialize::ObjectHandle h{f, &info};
 diff --git a/runtime/render/renderer.cpp b/runtime/render/renderer.cpp
-index 0d0b654..f476095 100644
+index 0d0b654..667ce98 100644
 --- a/runtime/render/renderer.cpp
 +++ b/runtime/render/renderer.cpp
 @@ -1,6 +1,7 @@
@@ -5587,7 +5588,7 @@ index 0d0b654..f476095 100644
      };
      auto covers_whole_screen = [&](const Rect& pr) {
          if (!dev) return true;
-@@ -1544,7 +1619,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1544,13 +1619,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
              target = live_target(cam);
              scene = target;
@@ -5596,7 +5597,17 @@ index 0d0b654..f476095 100644
              cam_pr = camera_pixel_rect(cam);
              full_screen = !target && covers_whole_screen(cam_pr);
              const int cam_w = std::max(1, int(cam_pr.width));
-@@ -1560,11 +1635,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+             const int cam_h = std::max(1, int(cam_pr.height));
+             const float rscale = render_scale();
+-            const bool scale_camera = (rscale < 1.0f) && !target && !cam->orthographic && blit_material() != nullptr;
++            // A camera that sees only the UI layer (5) keeps the screen's resolution: its text must stay readable.
++            const bool ui_only = cam->culling_mask == (1u << 5);
++            const bool scale_camera =
++                (rscale < 1.0f) && !target && !cam->orthographic && !ui_only && blit_material() != nullptr;
+             int scaled_w = cam_w, scaled_h = cam_h;
+             if (scale_camera) compute_scaled_rt_size(cam_w, cam_h, rscale, 16, scaled_w, scaled_h);
+             const bool use_scaled = scale_camera && (scaled_w < cam_w || scaled_h < cam_h);
+@@ -1560,11 +1638,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                      if (full_screen) {
                          release_temporary(screen_accum);
                          screen_accum = nullptr;
@@ -5620,7 +5631,7 @@ index 0d0b654..f476095 100644
                      if (!clears_color && screen_accum && full_screen) {
                          src = screen_accum;
                          screen_accum = nullptr;
-@@ -1663,7 +1749,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1663,7 +1752,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
              // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
              // are screen-sized and use the camera's pixel rect directly.
@@ -5630,7 +5641,7 @@ index 0d0b654..f476095 100644
              if (need_prepass) {
                  sc_setup.reset();
                  render_legacy_shadow(cam, items);
-@@ -1713,6 +1800,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1713,6 +1803,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              touch_gl();
              continue;
          }
@@ -6727,7 +6738,7 @@ index c2cb724..15be6df 100644
      bool big_endian() const { return big_endian_; }
      uint64_t file_size() const { return file_size_; }
 diff --git a/tests/core/vita_heap_test.cpp b/tests/core/vita_heap_test.cpp
-index e7e02a1..0e19b22 100644
+index e7e02a1..d327a0f 100644
 --- a/tests/core/vita_heap_test.cpp
 +++ b/tests/core/vita_heap_test.cpp
 @@ -21,6 +21,7 @@ void verify(bool condition, const char* expression, int line) {
@@ -6747,16 +6758,30 @@ index e7e02a1..0e19b22 100644
          if (size > max_block) return nullptr;
          void* p = ::operator new(size, std::align_val_t(4096));
          remaining -= size;
-@@ -36,6 +37,8 @@ struct FakeKernel {
+@@ -36,11 +37,21 @@ struct FakeKernel {
          blocks.emplace(uid, Block{p, size});
          return p;
      }
 +    static void* acquire_spare(size_t, int&) { return nullptr; }
-+    static void* acquire_video(size_t, int&) { return nullptr; }
++    static inline size_t video = 0;     // free video memory
++    static void* acquire_video(size_t size, int& uid) {
++        if (size > video) return nullptr;
++        void* p = ::operator new(size, std::align_val_t(4096));
++        video -= size;
++        uid = -next_id++;
++        blocks.emplace(uid, Block{p, size});
++        return p;
++    }
      static void release(int uid, void* base) {
          auto block = blocks.at(uid);
          check(block.base == base);
-@@ -118,6 +121,13 @@ void semantics() {
+         ::operator delete(base, std::align_val_t(4096));
+-        remaining += block.bytes;
++        (uid < 0 ? video : remaining) += block.bytes;
+         blocks.erase(uid);
+     }
+ };
+@@ -118,6 +129,29 @@ void semantics() {
      check(!h.live() && !h.committed());
      FakeKernel::remaining = user_reserve;
      check(!h.allocate(1));
@@ -6765,8 +6790,24 @@ index e7e02a1..0e19b22 100644
 +    void* last = h.allocate(1);
 +    check(last && !h.use_reserve);
 +    h.free(last);
++    // A big buffer takes video memory before the reserve, and only once the rest is gone; a small one never does.
++    FakeKernel::video = 8 * MiB;
++    check(!h.allocate(3 * MiB) && FakeKernel::video == 8 * MiB);
++    h.use_reserve = true;
++    void* big = h.allocate(3 * MiB);
++    check(big && !h.use_reserve && FakeKernel::video < 8 * MiB && FakeKernel::remaining == user_reserve);
++    h.use_reserve = true;
++    last = h.allocate(1);
++    check(last && !h.use_reserve && FakeKernel::remaining < user_reserve);
++    h.use_reserve = true;
++    void* bigger = h.allocate(6 * MiB);     // no room in video memory: the reserve
++    check(bigger && !h.use_reserve);
++    h.free(bigger);
++    h.free(last);
++    h.free(big);
++    check(FakeKernel::video == 8 * MiB && FakeKernel::remaining == user_reserve && !h.committed());
++    FakeKernel::video = 0;
 +    FakeKernel::from_reserve = false;
-+    FakeKernel::remaining = user_reserve;
      FakeKernel::remaining = 0;
      check(!h.allocate(1));
      FakeKernel::remaining = 320 * MiB;

@@ -393,7 +393,11 @@
      "UnityEngine.CoreModule.dll",
      "UnityEngine.JSONSerializeModule.dll",
      "MDSMultiplatformBase.dll",
-     "MagicLib.dll"
+     "MagicLib.dll",
+     "MagicGameplay.dll",
+     "Rewired_Core.dll",
+     "MagicLoading.dll",
+     "UnityEngine.Physics2DModule.dll"
     ]
    }
   },

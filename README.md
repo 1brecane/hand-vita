@@ -9,9 +9,9 @@ contains code and data from the game: don't share it.
 
 ## State
 
-The tutorial and the first level can be played on a real Vita, at about 11-19 fps. Not finished:
+The tutorial and the first two levels can be played on a real Vita, mostly at 23-35 fps. Not finished:
 
-- a crash when the game saves at the end of a level (a fix is being tested)
+- a crash when the game saves as the third level loads (a fix is being tested)
 - no audio and no videos
 - effects made with VFX Graph (dash trail, hits) aren't drawn
 - some colours and fog are wrong; the button icons are Xbox ones

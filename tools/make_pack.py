@@ -54,7 +54,8 @@ for a in pack["assemblies"]:
     if a["name"] == "MagicPlatformSteam":      # our own: no Steam
         a.clear()
         a.update({"name": "MagicPlatformSteam", "replacement": {"sources": ["platform/*.cs"], "bound_by": ["Assembly-CSharp"], "references":
-                  ["mscorlib.dll", "System.dll", "System.Core.dll", "UnityEngine.CoreModule.dll", "UnityEngine.JSONSerializeModule.dll", "MDSMultiplatformBase.dll", "MagicLib.dll"]}})
+                  ["mscorlib.dll", "System.dll", "System.Core.dll", "UnityEngine.CoreModule.dll", "UnityEngine.JSONSerializeModule.dll", "MDSMultiplatformBase.dll", "MagicLib.dll", "MagicGameplay.dll", "Rewired_Core.dll",
+                   "MagicLoading.dll", "UnityEngine.Physics2DModule.dll"]}})
 out = Path(__file__).resolve().parent.parent / "pack/game-pack.json"
 out.write_text(json.dumps(pack, indent=1) + "\n")
 print(out, len(files), "files pinned,", len(ASSEMBLIES), "assemblies")
