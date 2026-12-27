@@ -9,6 +9,8 @@ D3D registers hold untyped bits; Cg has floats. Each register component carries 
 'b' for a comparison's result (kept as 0 or 1, not as a bit mask), 'i' for an integer (kept as its value), else 'f'."""
 import os, re, struct, sys
 from collections import Counter
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from alleggerisci import light
 C = 'xyzw'
 OPS = dict(enumerate('''add and break breakc call callc case continue continuec cut default deriv_rtx deriv_rty discard div dp2 dp3 dp4 else
 emit emitthencut endif endloop endswitch eq exp frc ftoi ftou ge iadd if ieq ige ilt imad imax imin imul ine ineg ishl ishr itof label ld
@@ -19,6 +21,8 @@ dcl_output_sgv dcl_output_siv dcl_temps dcl_indexable_temp dcl_global_flags'''.s
 OPS.update({122: 'deriv_rtx', 123: 'deriv_rtx', 124: 'deriv_rty', 125: 'deriv_rty', 129: 'rcp', 108: 'lod'})
 INT = {'iadd', 'ieq', 'ige', 'ilt', 'imad', 'imax', 'imin', 'imul', 'ine', 'ineg', 'ishl', 'ishr', 'itof', 'udiv', 'ult', 'uge', 'umul', 'umad',
        'umax', 'umin', 'ushr', 'utof'}
+
+PLAIN = bool(os.environ.get('EFFETTI_SEMPLICI'))  # 1: the programs as they are, not made lighter (alleggerisci.py)
 
 
 class Unsupported(Exception): pass
@@ -357,7 +361,7 @@ def main():
     for l in open(src + '/pairs.tsv'):
         shader, pas, kw, vs, ps = l.rstrip('\n').split('\t')
         pairs[(shader, pas, frozenset(kw.split()))] = (vs, ps)
-    lines, bad, notes = ['# Made by tools/traduci_effetti.py from the game\'s own programs.', 'radical-cg-programs 1'], Counter(), Counter()
+    lines, bad, notes, lighter = ['# Made by tools/traduci_effetti.py from the game\'s own programs.', 'radical-cg-programs 1'], Counter(), Counter(), 0
     for (shader, pas, kw), (vs, ps) in sorted(pairs.items(), key=lambda x: (x[0][0], x[0][1], sorted(x[0][2]))):
         try:
             V, P = Program(f'{src}/{vs}.dxbc'), Program(f'{src}/{ps}.dxbc')
@@ -368,6 +372,8 @@ def main():
             wv, wp = Writer(V, links), Writer(P, links); tv, tp = wv.text(), wp.text()
         except Unsupported as e:
             bad[str(e)] += 1; print(f'NOT translated: {shader} pass {pas} [{" ".join(sorted(kw))}]: {e}'); continue
+        cheap = None if PLAIN else light(tp, tv)
+        if cheap: tp, tv, body = cheap; wp.out = ['    ' + re.sub(r'\bhalf(?=[234]?\b)', 'float', x) for x in body]; lighter += 1
         for n in wv.notes | wp.notes: notes[re.sub(r'\d+', 'N', n)] += 1
         a, b = f'{vs}-{ps[:6]}.vert.cg', f'{ps}-{vs[:6]}.frag.cg'
         open(f'{out}/{a}', 'w').write(tv); open(f'{out}/{b}', 'w').write(tp)
@@ -375,7 +381,7 @@ def main():
             open(f'{back}/{vs}.vs.hlsl', 'w').write(wv.hlsl()); open(f'{back}/{ps}.ps.hlsl', 'w').write(wp.hlsl())
         lines.append('\t'.join(['program', shader, pas, ' '.join(sorted(kw)) or '-', a, b]))
     open(out + '/cg-programs.txt', 'w').write('\n'.join(lines) + '\n')
-    print(f'{len(lines) - 2} of {len(pairs)} translated'); print('failures:', dict(bad)); print('notes:', dict(notes))
+    print(f'{len(lines) - 2} of {len(pairs)} translated, {lighter} made lighter'); print('failures:', dict(bad)); print('notes:', dict(notes))
 
 
 if __name__ == '__main__': main()

@@ -1,16 +1,26 @@
 diff --git a/hosts/linux/main.cpp b/hosts/linux/main.cpp
-index 848902e..465f186 100644
+index 848902e..cc102ab 100644
 --- a/hosts/linux/main.cpp
 +++ b/hosts/linux/main.cpp
-@@ -1,6 +1,7 @@
+@@ -1,7 +1,9 @@
  // Native Linux x86-64 host for Radical (OS glue over hosts/common/host_common.cpp; see docs/linux.md).
  #include <dlfcn.h>
  #include <dirent.h>
 +#include <execinfo.h>
  #include <limits.h>
++#include <mutex>
  #include <link.h>
  #include <signal.h>
-@@ -360,6 +361,9 @@ void on_crash_signal(int sig, siginfo_t* info, void* uctx) {
+ #include <sys/stat.h>
+@@ -18,6 +20,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "core/cold_memory.h"
+ #include "common/host_common.h"
+ #include "core/log.h"
+ #include "player/timing.h"
+@@ -360,6 +363,9 @@ void on_crash_signal(int sig, siginfo_t* info, void* uctx) {
      }
      buf.append_char('\n');
      write_all_sig(STDERR_FILENO, buf.data, buf.len);
@@ -20,7 +30,7 @@ index 848902e..465f186 100644
      ::_exit(3);
  }
  
-@@ -383,6 +387,8 @@ void linux_install_crash_handlers() {
+@@ -383,6 +389,8 @@ void linux_install_crash_handlers() {
      ss.ss_flags = 0;
      ::sigaltstack(&ss, nullptr);
  
@@ -29,8 +39,25 @@ index 848902e..465f186 100644
      struct sigaction sa {};
      sa.sa_sigaction = on_crash_signal;
      sigemptyset(&sa.sa_mask);
+@@ -433,5 +441,16 @@ int main(int argc, char** argv) {
+     std::vector<std::string> args;
+     args.reserve(argc > 1 ? size_t(argc - 1) : 0);
+     for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
++    // RADICAL_COLD_MEMORY=1: the files' object tables go where the console puts them (core/cold_memory.h), to test that.
++    if (const char* e = std::getenv("RADICAL_COLD_MEMORY"); e && *e == '1') {
++        struct Backend {
++            static uint8_t* alloc(size_t n) { return static_cast<uint8_t*>(std::malloc(n)); }
++            static void free(uint8_t* p) { std::free(p); }
++        };
++        static cold_memory::Arena<Backend>& arena = *new cold_memory::Arena<Backend>;
++        static std::mutex& m = *new std::mutex;
++        cold_memory::give.store([](void* p) { std::lock_guard<std::mutex> lk(m); arena.give(p); });
++        cold_memory::take.store([](size_t n) -> void* { std::lock_guard<std::mutex> lk(m); return arena.take(n); });
++    }
+     return host::run(args, make_platform());
+ }
 diff --git a/hosts/vita/game.cmake b/hosts/vita/game.cmake
-index 4717b60..b891e0b 100644
+index 4717b60..319e93b 100644
 --- a/hosts/vita/game.cmake
 +++ b/hosts/vita/game.cmake
 @@ -13,6 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
@@ -51,11 +78,39 @@ index 4717b60..b891e0b 100644
  if(RADICAL_VITA_TEST_CONTROLS)
    target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
  endif()
+@@ -254,6 +256,11 @@ foreach(f IN LISTS _CG_FILES)
+   list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
+ endforeach()
+ 
++if(EXISTS "${_G}/loading.bin")
++  list(APPEND _VPK_PACK_ARGS -a "${_G}/loading.bin=loading.bin")
++  list(APPEND _VPK_RESOURCES "${_G}/loading.bin")
++endif()
++
+ if(EXISTS "${_G}/cg-jobs.bin")
+   list(APPEND _VPK_PACK_ARGS -a "${_G}/cg-jobs.bin=cg-jobs.bin")
+   list(APPEND _VPK_RESOURCES "${_G}/cg-jobs.bin")
 diff --git a/hosts/vita/game_main.cpp b/hosts/vita/game_main.cpp
-index f737f9d..771c5eb 100644
+index f737f9d..ede9fcb 100644
 --- a/hosts/vita/game_main.cpp
 +++ b/hosts/vita/game_main.cpp
-@@ -175,6 +175,8 @@ extern char __start_dn2cpp_roots;
+@@ -110,6 +110,7 @@
+ 
+ #include "assets/assets.h"
+ #include "assets/settings.h"
++#include "core/cold_memory.h"
+ #include "core/data_pack_check.h"
+ #include "core/kernel_objects.h"
+ #include "core/log.h"
+@@ -134,6 +135,7 @@
+ #include "scripting/icalls.h"
+ #include "scripting/il2cpp_api.h"
+ #include "scripting/managed.h"
++#include "serialize/bundle.h"
+ #include "serialize/block_cache.h"
+ 
+ using namespace radical;
+@@ -175,6 +177,8 @@ extern char __start_dn2cpp_roots;
  extern char __stop_dn2cpp_roots;
  }
  
@@ -64,7 +119,119 @@ index f737f9d..771c5eb 100644
  namespace {
  
  struct Config {
-@@ -364,6 +366,8 @@ void log_memory(const char* when) {
+@@ -342,6 +346,96 @@ size_t vita_free_heap_bytes() {
+     return size_t(platform::c_heap_free_bytes());
+ }
+ 
++// CDRAM the device doesn't hold, for a load's compressed blocks (serialize::Bundle::SpareMemory): all but 8 MiB of it.
++SceUID g_lent_block = -1;
++void* lend_cdram(size_t want, size_t& got) {
++    SceKernelFreeMemorySizeInfo fm;
++    std::memset(&fm, 0, sizeof fm);
++    fm.size = sizeof fm;
++    if (sceKernelGetFreeMemorySize(&fm) < 0) return nullptr;
++    const size_t free_now = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram)), keep = size_t(8) << 20;
++    if (free_now < keep + (size_t(4) << 20)) return nullptr;
++    got = std::min(want, free_now - keep) & ~((size_t(1) << 20) - 1);
++    g_lent_block = sceKernelAllocMemBlock("radical_lent", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SceSize(got), nullptr);
++    if (g_lent_block < 0) return nullptr;
++    void* base = nullptr;
++    if (sceKernelGetMemBlockBase(g_lent_block, &base) >= 0) return base;
++    sceKernelFreeMemBlock(g_lent_block);
++    return nullptr;
++}
++void unlend_cdram(void*) { sceKernelFreeMemBlock(g_lent_block); }
++
++// The same for its inflated blocks, once main memory is short: all but 4 MiB. Called under the loader's lock.
++struct LentSlab {
++    SceUID uid = -1;
++    void* base = nullptr;
++} g_lent_slabs[4];
++void* lend_slab(size_t bytes) {
++    for (LentSlab& s : g_lent_slabs) {
++        if (s.base) continue;
++        SceKernelFreeMemorySizeInfo fm;
++        std::memset(&fm, 0, sizeof fm);
++        fm.size = sizeof fm;
++        if (sceKernelGetFreeMemorySize(&fm) < 0) return nullptr;
++        if (gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram)) < bytes + (size_t(4) << 20)) return nullptr;
++        s.uid = sceKernelAllocMemBlock("radical_lent_slab", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SceSize(bytes), nullptr);
++        if (s.uid < 0) return nullptr;
++        if (sceKernelGetMemBlockBase(s.uid, &s.base) >= 0) return s.base;
++        sceKernelFreeMemBlock(s.uid);
++        s.base = nullptr;
++        return nullptr;
++    }
++    return nullptr;
++}
++// The files' object tables (serialize/serialized_file.h), about 10 MiB for as long as the game runs (core/cold_memory.h).
++struct ColdBackend {
++    static uint8_t* alloc(size_t bytes) {
++        SceKernelFreeMemorySizeInfo fm;
++        std::memset(&fm, 0, sizeof fm);
++        fm.size = sizeof fm;
++        if (sceKernelGetFreeMemorySize(&fm) < 0) return nullptr;
++        if (gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram)) < bytes + (size_t(16) << 20)) return nullptr;
++        const SceUID uid = sceKernelAllocMemBlock("radical_cold", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, SceSize(bytes), nullptr);
++        if (uid < 0) return nullptr;
++        void* base = nullptr;
++        if (sceKernelGetMemBlockBase(uid, &base) < 0) {
++            sceKernelFreeMemBlock(uid);
++            return nullptr;
++        }
++        return static_cast<uint8_t*>(base);
++    }
++    static void free(uint8_t* base) {
++        const SceUID uid = sceKernelFindMemBlockByAddr(base, 0);
++        if (uid >= 0) sceKernelFreeMemBlock(uid);
++    }
++};
++struct ColdMemory {
++    platform::Mutex m;
++    cold_memory::Arena<ColdBackend> arena;
++};
++ColdMemory& cold() {
++    static ColdMemory& c = *new ColdMemory;
++    return c;
++}
++void* take_cold(size_t bytes) {
++    std::lock_guard<platform::Mutex> lk(cold().m);
++    return cold().arena.take(bytes);
++}
++void give_cold(void* p) {
++    std::lock_guard<platform::Mutex> lk(cold().m);
++    cold().arena.give(p);
++}
++
++void unlend_slab(void* p) {
++    for (LentSlab& s : g_lent_slabs) {
++        if (s.base != p) continue;
++        sceKernelFreeMemBlock(s.uid);
++        s.base = nullptr;
++        return;
++    }
++}
++
++extern "C" void radical_vita_heap_idle(size_t*, size_t*);
+ // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
+ void log_memory(const char* when) {
+     SceKernelFreeMemorySizeInfo fm;
+@@ -354,16 +448,21 @@ void log_memory(const char* when) {
+         free_phycont = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_phycont));
+     }
+     struct mallinfo mi = mallinfo();
++    size_t idle_small = 0, idle_buffers = 0;
++    radical_vita_heap_idle(&idle_small, &idle_buffers);
+     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
+     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
+     RLOG("mem",
+-         "%s: C heap %.1f MiB used of %.1f MiB taken (peak %.1f MiB); GC heap %.1f MiB; GXM CDRAM %.1f MiB used (peak "
++         "%s: C heap %.1f MiB used of %.1f MiB taken (peak %.1f MiB; idle %.1f + %.1f); GC heap %.1f MiB; GXM CDRAM %.1f MiB used (peak "
+          "%.1f), LPDDR %.1f MiB used (peak %.1f); kernel free: user %.1f MiB, CDRAM %.1f MiB, phycont %.1f MiB",
+-         when, mib(mi.uordblks), mib(mi.arena), mib(mi.usmblks), gc_heap >= 0 ? mib(double(gc_heap)) : -1.0,
++         when, mib(mi.uordblks), mib(mi.arena), mib(mi.usmblks), mib(double(idle_small)),
++         mib(double(idle_buffers)), gc_heap >= 0 ? mib(double(gc_heap)) : -1.0,
+          mib(g.cdram.used), mib(g.cdram.peak), mib(g.lpddr.used), mib(g.lpddr.peak), mib(double(free_user)),
           mib(double(free_cdram)), mib(double(free_phycont)));
  }
  
@@ -73,7 +240,7 @@ index f737f9d..771c5eb 100644
  // GC collections, timed from Boehm's collection events. The runtime registers its own callback (dn2cpp_gc.cpp), so
  // ours chains to it. What the events show depends on the GC's mode:
  // - A GC that stops the world (no write barriers) runs each collection whole, from GC_EVENT_START to GC_EVENT_END: the
-@@ -799,7 +803,7 @@ void check_stall() {
+@@ -799,7 +898,7 @@ void check_stall() {
      const uint64_t since = now - begun;
      if (since < uint64_t(g_stall_seconds * 1e6)) return;
      if (frame != reported_frame) reported_frame = frame, reports = 0, busy_ticks = 0;
@@ -82,7 +249,7 @@ index f737f9d..771c5eb 100644
      const auto in_text = [](uint32_t a) { return a >= g_text_base && a < g_text_base + g_text_size; };
      const auto off = [&](uint32_t a) { return in_text(a) ? unsigned(a - g_text_base) : 0u; };
      const auto put = [](int n, const char* fmt, auto... args) {  // snprintf into text[n..], n stays within it
-@@ -897,6 +901,7 @@ void watch_resume() {
+@@ -897,6 +996,7 @@ void watch_resume() {
      while (!g_resume_stop.load(std::memory_order_acquire)) {
          sceKernelDelayThreadCB(50 * 1000);
          if (g_resume_stop.load(std::memory_order_acquire)) break;
@@ -90,7 +257,7 @@ index f737f9d..771c5eb 100644
          if (++ticks < 10) continue;
          ticks = 0;
          check_stall();
-@@ -1287,6 +1292,10 @@ void on_new_failed() {
+@@ -1287,6 +1387,10 @@ void on_new_failed() {
                      unsigned(freed >> 10));
          return;
      }
@@ -101,7 +268,7 @@ index f737f9d..771c5eb 100644
      std::set_new_handler(nullptr);
      g_new_failed.store(true);
      char phase[256];
-@@ -1299,6 +1308,12 @@ void on_new_failed() {
+@@ -1299,6 +1403,12 @@ void on_new_failed() {
      const auto mi = mallinfo();
      RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u)", unsigned(mi.uordblks),
                    unsigned(mi.arena), unsigned(mi.usmblks));
@@ -114,8 +281,42 @@ index f737f9d..771c5eb 100644
  }
  
  // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
+@@ -1565,6 +1675,13 @@ int run_game() {
+          player::state.platform);
+     serialize::BlockCache::set_initial_blocks(serialize::BlockCache::kVitaStartupBlocks);
+     serialize::BlockCache::set_free_heap_probe(vita_free_heap_bytes);
++    if (const char* e = std::getenv("RADICAL_LEND_CDRAM"); !e || std::strcmp(e, "0") != 0)
++        serialize::Bundle::set_spare_memory({lend_cdram, unlend_cdram, lend_slab, unlend_slab});
++    // RADICAL_COLD_CDRAM=0 keeps the files' object tables in main memory.
++    if (const char* e = std::getenv("RADICAL_COLD_CDRAM"); !e || std::strcmp(e, "0") != 0) {
++        cold_memory::give.store(give_cold, std::memory_order_release);
++        cold_memory::take.store(take_cold, std::memory_order_release);
++    }
+     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
+     {
+         std::string pre_dir = g_config.shader_cache;
+@@ -1584,6 +1701,11 @@ int run_game() {
+         }
+     }
+ 
++    // The game's loading animation, from here until its first frames and whenever it loads (gfx/loading_screen.h).
++    if (const char* e = std::getenv("RADICAL_LOADING_SCREEN"); !bench && (!e || std::strcmp(e, "0") != 0) &&
++                                                               file_exists("app0:loading.bin"))
++        gfx::gxm::start_loading_screen("app0:loading.bin");
++
+     // The game's Cg programs, before any shader loads (render/program_source.h).
+     {
+         std::string manifest = g_config.cg_programs;
+@@ -1796,6 +1918,7 @@ int run_game() {
+         options.report_path = g_report_path;
+         rc = player::run(options);
+         g_stall_frame.store(-1, std::memory_order_release);  // no more frames: shutting down is not a stall
++        gfx::gxm::stop_loading_screen();
+     }
+     log_memory("end");
+     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
 diff --git a/hosts/vita/heap.cpp b/hosts/vita/heap.cpp
-index 41a2c1f..25bebbf 100644
+index 41a2c1f..901cb19 100644
 --- a/hosts/vita/heap.cpp
 +++ b/hosts/vita/heap.cpp
 @@ -25,6 +25,31 @@ struct Kernel {
@@ -160,8 +361,21 @@ index 41a2c1f..25bebbf 100644
  extern "C" {
  // Supply the whole sbrk object so crt0 doesn't reserve a second, fixed heap. There is no
  // contiguous program break across independent blocks.
+@@ -103,6 +131,12 @@ void _malloc_stats_r(_reent*) {}
+ int _mallopt_r(_reent*, int, int) { return 0; }
+ int _malloc_trim_r(_reent*, size_t) { return 0; }  // empty blocks are returned immediately
+ 
++// Free bytes inside the blocks already taken: in the small objects' pools and in the buffers'.
++void radical_vita_heap_idle(size_t* in_small, size_t* in_buffers) {
++    Lock lock(_REENT);
++    heap.idle(*in_small, *in_buffers);
++}
++
+ size_t radical_vita_heap_headroom() {
+     return heap.headroom(RADICAL_VITA_HEAP_MB * radical::vita::MiB);
+ }
 diff --git a/hosts/vita/heap.h b/hosts/vita/heap.h
-index 01b668d..5226362 100644
+index 01b668d..c68c7f5 100644
 --- a/hosts/vita/heap.h
 +++ b/hosts/vita/heap.h
 @@ -13,7 +13,11 @@
@@ -199,8 +413,40 @@ index 01b668d..5226362 100644
          if (!base) return nullptr;
          list = new (base) Region{list, bytes, uid, nullptr};
          const size_t total = committed() + bytes;
-@@ -90,6 +104,9 @@ public:
+@@ -82,14 +96,41 @@ class Heap {
+         return ptr;
+     }
+ 
++    void* from_pools(Region*& pools, size_t bytes, size_t alignment) {
++        for (Region** link = &pools; *link; link = &(*link)->next) {
++            Region* r = *link;
++            if (void* ptr = try_pool(r, bytes, alignment)) {
++                // Keep the active pool first for the common allocate/free pair.
++                *link = r->next;
++                r->next = pools;
++                pools = r;
++                return ptr;
++            }
++        }
++        return nullptr;
++    }
++
+ public:
+     // Readers include the OOM handler, which cannot take the allocator lock. Counters are
+     // individually accurate, but an allocation can take place between two reads.
+     static_assert(std::atomic<size_t>::is_always_lock_free);
+     size_t committed() const { return taken.load(std::memory_order_relaxed); }
      size_t live() const { return used.load(std::memory_order_relaxed); }
++    // Free bytes in the pools of small objects and in those of buffers. Under the allocator lock, as the calls below.
++    void idle(size_t& in_small, size_t& in_buffers) const {
++        auto sum = [](const Region* r) {
++            size_t n = 0;
++            for (; r; r = r->next) n += r->bytes - (r->pool ? tlsf_used_size(r->pool) : r->bytes);
++            return n;
++        };
++        in_small = sum(small);
++        in_buffers = sum(buffers);
++    }
      size_t high_water() const { return peak.load(std::memory_order_relaxed); }
  
 +    // Set where the only other way is to stop the game: the next block may come from the reserve.
@@ -209,6 +455,46 @@ index 01b668d..5226362 100644
      static size_t growth_room() {
          const size_t free = Backend::available();
          return free > user_reserve ? free - user_reserve : 0;
+@@ -114,19 +155,16 @@ public:
+         if (bytes > 512 * MiB || alignment > 512 * MiB) return nullptr;
+         if (bytes < pool_bytes / 2 && alignment <= page) {
+             Region*& pools = bytes < buffer_threshold ? small : buffers;
+-            for (Region** link = &pools; *link; link = &(*link)->next) {
+-                Region* r = *link;
+-                if (void* ptr = try_pool(r, bytes, alignment)) {
+-                    // Keep the active pool first for the common allocate/free pair.
+-                    *link = r->next;
+-                    r->next = pools;
+-                    pools = r;
+-                    return ptr;
+-                }
+-            }
++            if (void* ptr = from_pools(pools, bytes, alignment)) return ptr;
++            // Nothing left to grow by: a hole among the other partition's blocks comes before what the GC heap shares,
++            // and before giving up with megabytes idle there. Pinning such a block is the lesser harm by then.
++            if (growth_room() < pool_bytes)
++                if (void* ptr = from_pools(&pools == &small ? buffers : small, bytes, alignment)) return ptr;
+             // A fragmented or nearly exhausted partition may only have space for a smaller pool.
+             const size_t minimum = round_up(bytes + bytes / 16 + 64 * 1024, page);
+-            Region* r = acquire(pool_bytes, pools);
++            // From the reserve, which the GC heap shares, only about what is asked for.
++            const bool short_of_memory = use_reserve.load(std::memory_order_relaxed) && growth_room() < pool_bytes;
++            Region* r = short_of_memory ? acquire(minimum > MiB ? minimum : MiB, pools) : acquire(pool_bytes, pools);
+             if (!r) r = acquire(minimum, pools);
+             if (r) {
+                 r->pool = tlsf_create_with_pool(r + 1, r->bytes - sizeof(Region));
+diff --git a/runtime/animation/animation.cmake b/runtime/animation/animation.cmake
+index e467fed..d0b1824 100644
+--- a/runtime/animation/animation.cmake
++++ b/runtime/animation/animation.cmake
+@@ -4,6 +4,7 @@
+ 
+ target_sources(radical_runtime PRIVATE
+   runtime/animation/load.cpp
++  runtime/animation/read_ahead.cpp
+   runtime/animation/legacy.cpp
+   runtime/bindings/legacy_animation.cpp
+   runtime/animation/animator.cpp
 diff --git a/runtime/animation/animator.cpp b/runtime/animation/animator.cpp
 index 624d281..e7b28db 100644
 --- a/runtime/animation/animator.cpp
@@ -603,10 +889,18 @@ index 5165945..c4fe1b4 100644
      std::vector<ParamHashEntry> param_hash_table;     // flat open-addressed lookup table built in finalize()
      size_t param_hash_built_count = 0;
 diff --git a/runtime/animation/load.cpp b/runtime/animation/load.cpp
-index 410d9e3..9c332a6 100644
+index 410d9e3..e152a05 100644
 --- a/runtime/animation/load.cpp
 +++ b/runtime/animation/load.cpp
-@@ -451,6 +451,11 @@ Object* load_animation_clip(ser::ObjectHandle h) {
+@@ -16,6 +16,7 @@
+ 
+ #include "animation/data.h"
+ #include "animation/objects.h"
++#include "animation/read_ahead.h"
+ #include "assets/asset_objects.h"
+ #include "assets/assets.h"
+ #include "core/log.h"
+@@ -451,6 +452,11 @@ Object* load_animation_clip(ser::ObjectHandle h) {
          d->events.push_back(std::move(ev));
      }
      std::stable_sort(d->events.begin(), d->events.end(), [](const Event& a, const Event& b) { return a.time < b.time; });
@@ -618,7 +912,7 @@ index 410d9e3..9c332a6 100644
      if (!ok) {
          d->bindings.clear();
          d->has_root_curve = false;
-@@ -716,7 +721,26 @@ const ser::Field kTosFields[] = {
+@@ -716,7 +722,26 @@ const ser::Field kTosFields[] = {
  const ser::FieldTable kTosTable = {"pair", kTosFields, 2};
  const ser::ArrayOps kTosVec = {&kTosTable, ser::vec_resize<std::vector<TosData>>, ser::vec_at<std::vector<TosData>>};
  
@@ -645,7 +939,7 @@ index 410d9e3..9c332a6 100644
      std::string name;
      std::vector<LayerData> layers;
      std::vector<StateMachineData> machines;
-@@ -744,6 +768,10 @@ const ser::Field kControllerFields[] = {
+@@ -744,6 +769,10 @@ const ser::Field kControllerFields[] = {
      {"m_TOS", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, tos), nullptr, &kTosVec, true},
      {"m_AnimationClips", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, clips), nullptr, &kPPtrVec, true},
      {"m_StateMachineBehaviours", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, behaviours), nullptr, &kPPtrVec, true},
@@ -656,7 +950,7 @@ index 410d9e3..9c332a6 100644
  };
  const ser::FieldTable kControllerTable = {"AnimatorController", kControllerFields,
                                            sizeof kControllerFields / sizeof kControllerFields[0]};
-@@ -803,10 +831,18 @@ Object* load_animator_controller(ser::ObjectHandle h) {
+@@ -803,10 +832,18 @@ Object* load_animator_controller(ser::ObjectHandle h) {
      for (const u::PPtr& p : r.clips) ctrl->clips.push_back(fast_object_cast<AnimationClip>(assets::load(h.file, p)));
  
      auto d = std::make_shared<ControllerData>();
@@ -675,6 +969,193 @@ index 410d9e3..9c332a6 100644
      for (TosData& t : r.tos) d->names.emplace(t.first, std::move(t.second));
      for (const ValueData& v : r.values) {
          Parameter p;
+@@ -1106,6 +1143,7 @@ Object* ClipData::resolve_pptr(int32_t index) const {
+             return id ? find_object(id) : nullptr;
+         }
+     }
++    read_ahead(*this, idx);
+     Object* o = resolve(pptrs[idx].file_id, pptrs[idx].path_id);
+     std::lock_guard<platform::Mutex> lock(resolve_mutex);
+     if (!pptr_resolved[idx]) {
+diff --git a/runtime/animation/read_ahead.cpp b/runtime/animation/read_ahead.cpp
+new file mode 100644
+index 0000000..990af80
+--- /dev/null
++++ b/runtime/animation/read_ahead.cpp
+@@ -0,0 +1,143 @@
++#include "animation/read_ahead.h"
++
++#include <atomic>
++#include <cstdlib>
++#include <deque>
++#include <mutex>
++#include <vector>
++
++#include "animation/data.h"
++#include "assets/assets.h"
++#include "core/log.h"
++#include "core/mutex.h"
++#include "core/native_thread.h"
++#include "core/platform.h"
++#include "serialize/asset_db.h"
++#include "serialize/prefetch.h"
++#include "serialize/serialized_file.h"
++
++namespace radical::anim {
++namespace ser = radical::serialize;
++namespace {
++
++constexpr size_t kAhead = 24;                       // sprites per request
++constexpr size_t kMaxQueued = 256;
++constexpr uint64_t kGap = 8 * 1024;
++constexpr uint64_t kMaxRun = 64 * 1024;             // the loader may have to wait for one read
++constexpr uint64_t kUnusedKeepNs = 8'000'000'000;   // what nobody asked for goes after this
++constexpr int64_t kHeapReserve = int64_t(6) << 20;  // free C heap left alone
++
++struct Item {
++    ser::SerializedFile* file;
++    ser::prefetch::Range range;
++};
++
++struct Reader {
++    platform::Mutex m;
++    platform::WakeSignal wake;
++    platform::NativeThread thread;
++    std::deque<Item> queue;
++    std::atomic<bool> stop{false};
++    size_t budget = 0;
++    std::atomic<uint64_t> asked{0}, ready{0}, read_bytes{0};
++};
++Reader* g_reader = nullptr;
++
++void run(Reader* r) {
++    std::vector<ser::prefetch::Range> ranges;
++    while (!r->stop.load()) {
++        ser::SerializedFile* file = nullptr;
++        ranges.clear();
++        {
++            std::lock_guard<platform::Mutex> lk(r->m);
++            uint64_t bytes = 0;
++            while (!r->queue.empty() && (!file || r->queue.front().file == file) && bytes < kMaxRun) {
++                file = r->queue.front().file;
++                ranges.push_back(r->queue.front().range);
++                bytes += r->queue.front().range.size;
++                r->queue.pop_front();
++            }
++        }
++        if (!file) {
++            const bool held = ser::prefetch::held_bytes().load() != 0;
++            if (held) ser::prefetch::evict_used_everywhere(kUnusedKeepNs);
++            if (held) r->wake.wait_for(1.0);
++            else r->wake.wait();
++            continue;
++        }
++        const int64_t heap = platform::c_heap_free_bytes();
++        const size_t want = size_t(kMaxRun) + ranges.back().size;
++        if (heap >= 0 && heap < kHeapReserve + int64_t(want)) continue;  // left to their own first use
++        if (ser::prefetch::held_bytes().load() + want > r->budget) {
++            ser::prefetch::evict_used_everywhere(kUnusedKeepNs);
++            if (ser::prefetch::held_bytes().load() + want > r->budget) continue;
++        }
++        r->read_bytes += file->prefetch_ranges(ranges, kGap, kMaxRun);
++    }
++}
++
++Reader* reader() {
++    static Reader* const r = []() -> Reader* {
++        const char* s = std::getenv("RADICAL_ANIM_READ_AHEAD_KB");
++        const long kb = s ? std::strtol(s, nullptr, 10) : 0;
++        if (kb <= 0) return nullptr;
++        auto* made = new Reader();
++        made->budget = size_t(kb) << 10;
++        if (!made->thread.start("radical_anim_ahead", [made] { run(made); }, 64 * 1024,
++                                platform::NativeThread::Priority::Low)) {
++            RERROR("anim", "the read-ahead thread can't be started");
++            delete made;
++            return nullptr;
++        }
++        g_reader = made;
++        return made;
++    }();
++    return r;
++}
++
++}  // namespace
++
++void read_ahead(const ClipData& clip, size_t index) {
++    Reader* r = reader();
++    if (!r || !clip.file || r->stop.load()) return;
++    const auto handle = [&](size_t i) {
++        ser::unity::PPtr p;
++        p.file_id = clip.pptrs[i].file_id;
++        p.path_id = clip.pptrs[i].path_id;
++        return assets::db().resolve(clip.file, p);
++    };
++    const ser::ObjectHandle now = handle(index);
++    if (!now || assets::is_loaded(now)) return;
++    r->asked++;
++    if (now.file->prefetch_holds(now.offset(), now.size())) r->ready++;
++    const size_t n = clip.pptrs.size();
++    std::vector<Item> items;
++    for (size_t k = 1; k < n && k <= kAhead; ++k) {
++        const ser::ObjectHandle h = handle((index + k) % n);
++        if (!h || assets::is_loaded(h) || h.size() > kMaxRun) continue;
++        if (h.file->prefetch_holds(h.offset(), h.size())) continue;
++        items.push_back({h.file, {h.offset(), h.size()}});
++    }
++    if (items.empty()) return;
++    {
++        std::lock_guard<platform::Mutex> lk(r->m);
++        for (const Item& it : items) {
++            bool queued = false;
++            for (const Item& q : r->queue) queued = queued || (q.file == it.file && q.range.offset == it.range.offset);
++            if (!queued) r->queue.push_back(it);
++        }
++        while (r->queue.size() > kMaxQueued) r->queue.pop_front();
++    }
++    r->wake.notify();
++}
++
++void read_ahead_shutdown() {
++    Reader* r = g_reader;
++    if (!r || r->stop.exchange(true)) return;
++    r->wake.notify();
++    r->thread.join();
++    RLOG("anim", "read ahead %.2f MiB of sprites; %llu of the %llu first shown were ready",
++         r->read_bytes.load() / 1048576.0, (unsigned long long)r->ready.load(), (unsigned long long)r->asked.load());
++}
++
++}  // namespace radical::anim
+diff --git a/runtime/animation/read_ahead.h b/runtime/animation/read_ahead.h
+new file mode 100644
+index 0000000..d1385ea
+--- /dev/null
++++ b/runtime/animation/read_ahead.h
+@@ -0,0 +1,24 @@
++// Reads an animation's sprites ahead of the frames that show them.
++//
++// A sprite animation's sprites load the first time each is shown: on the PS Vita a few small reads from the memory
++// card each, about 10 ms, on the visible frame, one after another while the animation plays for the first time. When a
++// clip asks for one that isn't loaded, the ones after it are read by another thread and kept in memory
++// (serialize/prefetch.h), so their own first use decodes them without touching the card. What the game sees is the
++// same; only when the bytes are read changes.
++//
++// RADICAL_ANIM_READ_AHEAD_KB: how much may be held (0, the default: off). What nobody used is freed after a while.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace radical::anim {
++
++struct ClipData;
++
++// The clip is about to load pptrs[index]: queue the ones after it. Any thread that may load.
++void read_ahead(const ClipData& clip, size_t index);
++// Stops the reader. No reads are under way after it returns.
++void read_ahead_shutdown();
++
++}  // namespace radical::anim
 diff --git a/runtime/assets/assets.cmake b/runtime/assets/assets.cmake
 index 912fce2..70c1a58 100644
 --- a/runtime/assets/assets.cmake
@@ -3436,11 +3917,168 @@ index 36604e8..c5ee4ba 100644
  RADICAL_ICALL("UnityEngine.Experimental.Rendering.GraphicsFormatUtility::IsPVRTCFormat(UnityEngine.Experimental.Rendering.GraphicsFormat)",
                bool, gfu_is_pvrtc, (int32_t f)) {
      return f >= 110 && f <= 117;
+diff --git a/runtime/core/cold_memory.h b/runtime/core/cold_memory.h
+new file mode 100644
+index 0000000..0ce5b2a
+--- /dev/null
++++ b/runtime/core/cold_memory.h
+@@ -0,0 +1,85 @@
++// Memory for big tables that are written once and read now and then: on the console, video memory, which the CPU reads
++// uncached and without exclusive access (so nothing with an atomic or a lock in it). Unset, or null: none, the C heap.
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <iterator>
++#include <map>
++#include <vector>
++
++namespace radical::cold_memory {
++
++inline std::atomic<void* (*)(size_t)> take{nullptr};
++inline std::atomic<void (*)(void*)> give{nullptr};
++
++// Parts of a few big blocks from `Backend` (static uint8_t* alloc(size_t), static void free(uint8_t*)), first fit, a
++// block going back once nothing uses it. The bookkeeping is in the C heap. The caller serializes the calls.
++template <class Backend>
++class Arena {
++public:
++    static constexpr size_t kBlock = size_t(2) << 20, kAlign = 64;
++
++    void* take(size_t bytes) {
++        bytes = (bytes + kAlign - 1) & ~(kAlign - 1);
++        for (Block& b : blocks_)
++            if (void* p = fit(b, bytes)) return p;
++        const size_t size = bytes > kBlock ? (bytes + (size_t(256) << 10) - 1) & ~((size_t(256) << 10) - 1) : kBlock;
++        uint8_t* base = Backend::alloc(size);
++        if (!base) return nullptr;
++        blocks_.push_back({base, size, {{0, size}}, {}});
++        return fit(blocks_.back(), bytes);
++    }
++    void give(void* p) {
++        for (size_t i = 0; i < blocks_.size(); i++) {
++            Block& b = blocks_[i];
++            const size_t at = size_t(static_cast<uint8_t*>(p) - b.base);
++            if (static_cast<uint8_t*>(p) < b.base || at >= b.size) continue;
++            const auto used = b.used.find(at);
++            auto [it, fresh] = b.free.emplace(at, used->second);
++            (void)fresh;
++            b.used.erase(used);
++            if (const auto next = std::next(it); next != b.free.end() && it->first + it->second == next->first) {
++                it->second += next->second;
++                b.free.erase(next);
++            }
++            if (it != b.free.begin())
++                if (const auto prev = std::prev(it); prev->first + prev->second == it->first) {
++                    prev->second += it->second;
++                    b.free.erase(it);
++                }
++            if (b.used.empty()) {
++                Backend::free(b.base);
++                blocks_.erase(blocks_.begin() + std::ptrdiff_t(i));
++            }
++            return;
++        }
++    }
++    size_t reserved() const {
++        size_t n = 0;
++        for (const Block& b : blocks_) n += b.size;
++        return n;
++    }
++
++private:
++    struct Block {
++        uint8_t* base;
++        size_t size;
++        std::map<size_t, size_t> free, used;  // offset, size
++    };
++    static void* fit(Block& b, size_t bytes) {
++        for (auto it = b.free.begin(); it != b.free.end(); ++it) {
++            if (it->second < bytes) continue;
++            const size_t at = it->first, rest = it->second - bytes;
++            b.free.erase(it);
++            if (rest) b.free.emplace(at + bytes, rest);
++            b.used.emplace(at, bytes);
++            return b.base + at;
++        }
++        return nullptr;
++    }
++    std::vector<Block> blocks_;
++};
++
++}  // namespace radical::cold_memory
+diff --git a/runtime/core/kernel_objects_vita.cpp b/runtime/core/kernel_objects_vita.cpp
+index 03239b2..dfd27a0 100644
+--- a/runtime/core/kernel_objects_vita.cpp
++++ b/runtime/core/kernel_objects_vita.cpp
+@@ -229,6 +229,8 @@ int __wrap_sem_destroy(sem_t* s) {
+ 
+ }  // extern "C"
+ 
++extern "C" __attribute__((weak)) void radical_gc_last_resort_stats(unsigned long long*, unsigned long long*, unsigned long*);
++
+ namespace radical::platform {
+ 
+ std::string kernel_object_summary() {
+@@ -240,7 +242,14 @@ std::string kernel_object_summary() {
+                   c(g_sema), g_sema.peak.load(std::memory_order_relaxed), g_sema.made.load(std::memory_order_relaxed),
+                   g_sema.failed.load(std::memory_order_relaxed), c(g_mutex), c(g_event_flag), c(g_pthread_mutex),
+                   c(g_pthread_cond), c(g_sem));
+-    return buf;
++    // What the GC heap took once the kernel had no block left (runtime/dn2cpp/gc/vita_platform.inc).
++    unsigned long long phycont = 0, c_heap = 0;
++    unsigned long failed = 0;
++    if (radical_gc_last_resort_stats) radical_gc_last_resort_stats(&phycont, &c_heap, &failed);
++    char last[128];
++    std::snprintf(last, sizeof last, "; GC last resort: phycont %llu KiB, C heap %llu KiB, refused %lu", phycont >> 10,
++                  c_heap >> 10, failed);
++    return std::string(buf) + last;
+ }
+ 
+ void configure_kernel_objects() {
+diff --git a/runtime/core/lent_cdram.h b/runtime/core/lent_cdram.h
+new file mode 100644
+index 0000000..dbf33e3
+--- /dev/null
++++ b/runtime/core/lent_cdram.h
+@@ -0,0 +1,19 @@
++// The console's video memory (CDRAM) that nothing on the GPU uses yet, lent to the loader while a load goes on
++// (serialize/bundle.cpp). It counts as free: the device's figures add `bytes`, and a CDRAM block it can't otherwise
++// have calls `take_back` first.
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++
++namespace radical::lent_cdram {
++
++inline std::atomic<size_t> bytes{0};
++inline std::atomic<void (*)()> take_back{nullptr};
++
++inline void reclaim() {
++    if (bytes.load(std::memory_order_acquire) == 0) return;
++    if (auto f = take_back.load(std::memory_order_acquire)) f();
++}
++
++}  // namespace radical::lent_cdram
 diff --git a/runtime/dn2cpp/dn2cpp_nrbf.cpp b/runtime/dn2cpp/dn2cpp_nrbf.cpp
-index 6d1a642..6f22a01 100644
+index 6d1a642..2864937 100644
 --- a/runtime/dn2cpp/dn2cpp_nrbf.cpp
 +++ b/runtime/dn2cpp/dn2cpp_nrbf.cpp
-@@ -723,6 +723,18 @@ std::string clr_name_of_ti(const Dn2CppTypeInfo* ti, std::string* out_asm) {
+@@ -3,9 +3,11 @@
+ // over RadicalBackend metadata tables and dn2cpp's object/array/GC runtime.
+ // Portable C++17: compiles cleanly on both Windows PC (MinGW GCC) and PS Vita (vitasdk ARMv7).
+ #include "dn2cpp_radical.h"
++void dn2cpp_diag_printf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -723,6 +725,18 @@ std::string clr_name_of_ti(const Dn2CppTypeInfo* ti, std::string* out_asm) {
      return ti->name ? ti->name : "System.Object";
  }
  
@@ -3459,7 +4097,116 @@ index 6d1a642..6f22a01 100644
  NrbfPrimitiveType enum_underlying_prim(const RadicalClassDesc* cd) {
      if (!cd) return kPrimInt32;
      if (cd->enum_basetype) {
-@@ -1336,7 +1348,7 @@ struct NrbfSerializer {
+@@ -803,6 +817,42 @@ struct StreamWriter {
+     void (*write_fn)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t) = nullptr;
+     Dn2CppArrayN* io_buf = nullptr;
+     std::vector<uint8_t> buf;
++    // A MemoryStream doubles its buffer as it's written to, and each of those big blocks may make the GC's heap grow for
++    // good: what goes to one is kept here, in pieces, and written in one call at the end, for a buffer of its exact size.
++    bool to_memory = false;
++    std::vector<std::vector<uint8_t>> pieces;
++
++    void finish() {
++        flush();
++        if (pieces.empty()) return;
++        size_t total = 0;
++        for (const auto& p : pieces) total += p.size();
++        if (total > size_t(INT32_MAX)) throw_serialization_error("The stream is too long.");
++        // An array of the C heap: the stream only copies from it, and the GC looks at none but its own blocks.
++        constexpr size_t header = offsetof(Dn2CppArrayN, data);
++        constexpr size_t align = alignof(Dn2CppArrayN);
++        const std::unique_ptr<uint8_t[]> room(new uint8_t[header + total + align]);
++        auto* whole = reinterpret_cast<Dn2CppArrayN*>((reinterpret_cast<uintptr_t>(room.get()) + align - 1) & ~uintptr_t(align - 1));
++        std::memcpy(static_cast<void*>(whole), io_buf, header);
++        whole->length = static_cast<int32_t>(total);
++        uint8_t* at = reinterpret_cast<uint8_t*>(whole) + header;
++        for (auto& p : pieces) {
++            std::memcpy(at, p.data(), p.size());
++            at += p.size();
++            std::vector<uint8_t>().swap(p);
++        }
++        pieces.clear();
++        write_fn(stream, whole, 0, static_cast<int32_t>(total));
++    }
++
++    void put(const uint8_t* p, int32_t n) {
++        if (to_memory) {
++            pieces.emplace_back(p, p + n);
++            return;
++        }
++        std::memcpy(io_buf->data, p, static_cast<size_t>(n));
++        write_fn(stream, io_buf, 0, n);
++    }
+ 
+     StreamWriter(Dn2CppObject* s, GcRootPool& roots) : stream(s) {
+         const RadicalModuleRegistration* reg = dn2cpp_radical_get_module_reg();
+@@ -815,14 +865,14 @@ struct StreamWriter {
+         io_buf = reinterpret_cast<Dn2CppArrayN*>(dn2cpp_array_create_instance(byte_ty, &cap, 1));
+         roots.add(io_buf);
+         buf.reserve(4096);
++        to_memory = stream->type && stream->type->name && std::strcmp(stream->type->name, "System.IO.MemoryStream") == 0;
+     }
+ 
+     void flush() {
+         size_t pos = 0;
+         while (pos < buf.size()) {
+             int32_t chunk = static_cast<int32_t>(std::min<size_t>(buf.size() - pos, static_cast<size_t>(io_buf->length)));
+-            std::memcpy(io_buf->data, buf.data() + pos, static_cast<size_t>(chunk));
+-            write_fn(stream, io_buf, 0, chunk);
++            put(buf.data() + pos, chunk);
+             pos += static_cast<size_t>(chunk);
+         }
+         buf.clear();
+@@ -838,8 +888,7 @@ struct StreamWriter {
+             size_t pos = 0;
+             while (pos < n) {
+                 int32_t chunk = static_cast<int32_t>(std::min<size_t>(n - pos, static_cast<size_t>(io_buf->length)));
+-                std::memcpy(io_buf->data, p + pos, static_cast<size_t>(chunk));
+-                write_fn(stream, io_buf, 0, chunk);
++                put(p + pos, chunk);
+                 pos += static_cast<size_t>(chunk);
+             }
+             return;
+@@ -1328,6 +1377,38 @@ struct NrbfSerializer {
+         }
+     }
+ 
++    // What write_class_record needs of a class, worked out once: a save has thousands of objects of a few classes.
++    struct ClassPlan {
++        std::vector<SerialFieldInfo> fields;
++        std::vector<TypeInfoWire> wire;
++        std::vector<NullableLayout> nullable;                // cd null: not a Nullable
++        std::vector<const RadicalClassDesc*> value_class;    // of a struct field
++        bool libraries_written = false;
++    };
++    std::unordered_map<const RadicalClassDesc*, std::unique_ptr<ClassPlan>> plans;
++
++    ClassPlan& plan_of(const RadicalClassDesc* cd) {
++        std::unique_ptr<ClassPlan>& plan = plans[cd];
++        if (plan) return *plan;
++        plan = std::make_unique<ClassPlan>();
++        ClassPlan& p = *plan;
++        p.fields = meta_index().collect_serial_fields(cd);
++        for (const auto& sf : p.fields) {
++            p.wire.push_back(describe_type_for_wire(sf.field_ti, sf.desc->type));
++            NullableLayout nl{};
++            const RadicalClassDesc* value_class = nullptr;
++            if (sf.field_ti && (sf.field_ti->flags & DN2CPP_TF_VALUETYPE) != 0 && p.wire.back().btype != kBinPrimitive) {
++                if (!get_nullable_layout(sf.field_ti, &nl)) {
++                    nl = NullableLayout{};
++                    value_class = meta_index().find_by_ti(sf.field_ti);
++                }
++            }
++            p.nullable.push_back(nl);
++            p.value_class.push_back(value_class);
++        }
++        return p;
++    }
++
+     void write_class_record(int32_t oid, const RadicalClassDesc* cd, const uint8_t* data_ptr, bool is_boxed,
+                             int depth) {
+         if (depth > kMaxRecursionDepth) {
+@@ -1336,15 +1417,17 @@ struct NrbfSerializer {
          if (!cd) {
              throw_serialization_error("Missing metadata for serialized object.");
          }
@@ -3468,7 +4215,48 @@ index 6d1a642..6f22a01 100644
              std::string name = cd->clr_full_name ? cd->clr_full_name : (cd->full_name ? cd->full_name : "unknown");
              throw_serialization_error_str("Type '" + name + "' is not marked as serializable.");
          }
-@@ -1807,6 +1819,9 @@ struct NrbfSerializer {
+ 
+         // Pre-emit any required BinaryLibrary records BEFORE starting a top-level class record.
+-        if (depth == 0) {
++        ClassPlan* const plan = cd->is_enum ? nullptr : &plan_of(cd);
++        if (depth == 0 && !(plan && plan->libraries_written)) {
+             std::unordered_set<const RadicalClassDesc*> vis;
+             pre_emit_libraries_for_class(cd, vis, 0);
++            if (plan) plan->libraries_written = true;
+         }
+ 
+         if (cd->is_enum) {
+@@ -1379,12 +1462,8 @@ struct NrbfSerializer {
+             return;
+         }
+ 
+-        auto fields = meta_index().collect_serial_fields(cd);
+-        std::vector<TypeInfoWire> wire_types;
+-        wire_types.reserve(fields.size());
+-        for (const auto& sf : fields) {
+-            wire_types.push_back(describe_type_for_wire(sf.field_ti, sf.desc->type));
+-        }
++        const auto& fields = plan->fields;
++        const auto& wire_types = plan->wire;
+ 
+         auto mit = class_meta_id.find(cd);
+         if (mit != class_meta_id.end()) {
+@@ -1435,11 +1514,10 @@ struct NrbfSerializer {
+                 std::memcpy(&o, field_ptr, sizeof(o));
+                 write_object_slot(o, depth + 1);
+             } else if (sf.field_ti && (sf.field_ti->flags & DN2CPP_TF_VALUETYPE) != 0) {
+-                NullableLayout nl{};
+-                if (get_nullable_layout(sf.field_ti, &nl)) {
+-                    write_nullable_inline(nl, field_ptr, depth + 1);
++                if (plan->nullable[i].cd) {
++                    write_nullable_inline(plan->nullable[i], field_ptr, depth + 1);
+                 } else {
+-                    const RadicalClassDesc* fcd = meta_index().find_by_ti(sf.field_ti);
++                    const RadicalClassDesc* fcd = plan->value_class[i];
+                     if (!fcd) {
+                         throw_serialization_error_str(std::string("Missing metadata for value-type field '") + sf.wire_name + "'.");
+                     }
+@@ -1807,13 +1885,16 @@ struct NrbfSerializer {
                      write_boxed_primitive_root(oid, obj, bp);
                  } else {
                      const RadicalClassDesc* cd = meta_index().find_by_ti(obj->type);
@@ -3478,6 +4266,45 @@ index 6d1a642..6f22a01 100644
                      write_class_record(oid, cd, reinterpret_cast<const uint8_t*>(obj), true, 0);
                  }
              }
+         }
+ 
+         w.write_u8(kRecMessageEnd);
+-        w.flush();
++        w.finish();
+         roots.keep_alive();
+     }
+ };
+@@ -2794,17 +2875,29 @@ struct NrbfDeserializer {
+ 
+ extern "C" {
+ 
++static void log_if_slow(const char* what, const Dn2CppObject* graph, int objects, std::chrono::steady_clock::time_point t0) {
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    if (ms >= 20)
++        dn2cpp_diag_printf("nrbf: %s a %s, %d objects, in %.1f ms", what,
++                           graph && graph->type && graph->type->name ? graph->type->name : "?", objects, ms);
++}
++
+ RADICAL_DN2CPP_EXPORT void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph) {
+     if (!stream) dn2cpp_throw_argument_null_param("serializationStream");
+     if (!graph) dn2cpp_throw_argument_null_param("graph");
++    const auto t0 = std::chrono::steady_clock::now();
+     NrbfSerializer ser(stream);
+     ser.serialize(graph);
++    log_if_slow("wrote", graph, ser.next_id - 1, t0);
+ }
+ 
+ RADICAL_DN2CPP_EXPORT Dn2CppObject* dn2cpp_radical_bf_deserialize(Dn2CppObject* stream) {
+     if (!stream) dn2cpp_throw_argument_null_param("serializationStream");
++    const auto t0 = std::chrono::steady_clock::now();
+     NrbfDeserializer de(stream);
+-    return de.deserialize();
++    Dn2CppObject* graph = de.deserialize();
++    log_if_slow("read", graph, 0, t0);
++    return graph;
+ }
+ 
+ }  // extern "C"
 diff --git a/runtime/dn2cpp/dn2cpp_openssl_aes.cpp b/runtime/dn2cpp/dn2cpp_openssl_aes.cpp
 index 1ce43e1..880710b 100644
 --- a/runtime/dn2cpp/dn2cpp_openssl_aes.cpp
@@ -3703,6 +4530,48 @@ index 744ab1d..818eaa7 100644
  
  separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
  set(RADICAL_DN2CPP_COMMON_FLAGS
+diff --git a/runtime/dn2cpp/dn2cpp_vita_gc.c b/runtime/dn2cpp/dn2cpp_vita_gc.c
+index 3d9ed21..95bcdb3 100644
+--- a/runtime/dn2cpp/dn2cpp_vita_gc.c
++++ b/runtime/dn2cpp/dn2cpp_vita_gc.c
+@@ -22,6 +22,12 @@
+ #define GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(n) \
+     typedef char radical_slots_fit[(n) <= PLATFORM_GC_REG_STORAGE_SIZE ? 1 : -1]
+ 
++/* alloc.c, before it makes the heap bigger. */
++static int radical_gc_collect_first(void);
++#define RADICAL_GC_COLLECT_BEFORE_EXPAND radical_gc_collect_first
++static int radical_gc_expand_little(void);
++#define RADICAL_GC_EXPAND_LITTLE radical_gc_expand_little
++
+ #include "extra/gc.c"
+ 
+ /* Upstream bdwgc 8.2.8 does not carry Unity's GC_on_mark_stack_empty profiler hook;
+@@ -30,4 +36,24 @@ typedef struct GC_ms_entry* (*GC_mark_stack_empty_proc)(struct GC_ms_entry*, str
+ static GC_mark_stack_empty_proc GC_on_mark_stack_empty = 0;
+ 
+ #include "vita_platform.inc"
++
++static int radical_gc_free_below(int mib)
++{
++    SceKernelFreeMemorySizeInfo fm;
++    memset(&fm, 0, sizeof(fm));
++    fm.size = sizeof(fm);
++    return sceKernelGetFreeMemorySize(&fm) == 0 && (int)fm.size_user < (mib << 20);
++}
++
++/* Under 48 MiB of main memory free, and 2 MiB or more allocated since the last collection. */
++static int radical_gc_collect_first(void)
++{
++    return GC_bytes_allocd >= ((word)2 << 20) && radical_gc_free_below(48);
++}
++
++/* Entering a level takes some 60 MiB: the heap grows by the least it can from before that. */
++static int radical_gc_expand_little(void)
++{
++    return radical_gc_free_below(96);
++}
+ #include "roots_verify.inc"
 diff --git a/runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp b/runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp
 index d9e9500..11903a9 100644
 --- a/runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp
@@ -3898,6 +4767,56 @@ index 0000000..7369309
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/runtime/dn2cpp/gc/vita_platform.inc b/runtime/dn2cpp/gc/vita_platform.inc
+index c9fa945..a76c623 100644
+--- a/runtime/dn2cpp/gc/vita_platform.inc
++++ b/runtime/dn2cpp/gc/vita_platform.inc
+@@ -861,10 +861,44 @@ static void *radical_alloc_phycont(size_t size, void *ctx)
+     return radical_alloc_memblock("radical_gc_phy", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, size, 0);
+ }
+ 
++/* The kernel has no USER_RW block left: first the phycont kept for system dialogs (a dialog that can't open is better
++ * than the game ending), one whole chunk of its 6 MiB; then a request below a chunk is taken from the C heap, which often has room in what it
++ * already holds. (The arena asks for a whole chunk first and then for the size it needs: that second request gets
++ * here.) memalign, not new: a failure must not run the new handler. The GC's lock is held and the world runs,
++ * so another thread in malloc goes on and releases its lock. */
++extern void *memalign(size_t alignment, size_t bytes);
++static unsigned long long radical_c_heap_bytes;
++static unsigned long long radical_last_phycont_bytes;
++static unsigned long radical_last_resort_failed;
++
++/* What the GC heap took when the kernel had no USER_RW block left, for the host's report. */
++void radical_gc_last_resort_stats(unsigned long long *phycont, unsigned long long *c_heap, unsigned long *failed)
++{
++    *phycont = radical_last_phycont_bytes;
++    *c_heap = radical_c_heap_bytes;
++    *failed = radical_last_resort_failed;
++}
+ static void *radical_alloc_user(size_t size, void *ctx)
+ {
++    void *p;
+     (void)ctx;
+-    return radical_alloc_memblock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, 1);
++    p = radical_alloc_memblock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, 1);
++    if (!p && size >= RADICAL_PHYCONT_ALIGN && (size & (RADICAL_PHYCONT_ALIGN - 1u)) == 0) {
++        p = radical_alloc_phycont(size, NULL);
++        if (p)
++            radical_last_phycont_bytes += size;
++    }
++    /* With the world stopped (the mark stack growing), a stopped thread may hold malloc's lock. */
++    if (p || size >= RADICAL_ARENA_CHUNK || radical_gc_world_stopped())
++        return p;
++    p = memalign(RADICAL_ARENA_PAGE_SIZE, size);
++    if (p)
++        radical_c_heap_bytes += size;
++    else
++        radical_last_resort_failed++;
++    sceClibPrintf("vita_platform: GC heap +%u KiB from the C heap: %s (total %llu KiB)\n", (unsigned)(size >> 10),
++                  p ? "ok" : "failed", radical_c_heap_bytes >> 10);
++    return p;
+ }
+ 
+ static RadicalBlockPool radical_block_pool = {
 diff --git a/runtime/dn2cpp/win32_hash.h b/runtime/dn2cpp/win32_hash.h
 new file mode 100644
 index 0000000..fc94225
@@ -4235,10 +5154,122 @@ index bcfc2c8..dea3fb9 100644
                    mode.c_str());
          }
 diff --git a/runtime/gfx/gxm/device_gxm.cpp b/runtime/gfx/gxm/device_gxm.cpp
-index 5b0e3fb..4983744 100644
+index 5b0e3fb..2a5b626 100644
 --- a/runtime/gfx/gxm/device_gxm.cpp
 +++ b/runtime/gfx/gxm/device_gxm.cpp
-@@ -1994,6 +1994,20 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback,
+@@ -40,16 +40,21 @@
+ #include <cstring>
+ #include <deque>
+ #include <map>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "core/lent_cdram.h"
++#include "core/mutex.h"
++#include "core/native_thread.h"
+ #include "core/env_switch.h"
+ #include "core/log.h"
+ #include "core/platform.h"
+ #include "core/profile.h"
+ #include "core/trophy.h"
+ #include "gfx/device.h"
++#include "gfx/loading_screen.h"
+ #include "gfx/transient_pool.h"
+ #include "gfx/gxm/gxm.h"
+ #include "gfx/gxm/gxm_backbuffer_clear.h"
+@@ -127,6 +132,10 @@ public:
+             return {};
+         }
+         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
++        if (uid < 0 && type_ == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW && lent_cdram::bytes.load(std::memory_order_acquire)) {
++            lent_cdram::reclaim();
++            uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
++        }
+         if (uid < 0) {
+             frame_blocks().seconds += platform::now() - t0;
+             if (!quiet) RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
+@@ -670,6 +679,18 @@ int make_black_framebuffer(const char*& where) {
+     return r;
+ }
+ 
++// The loading animation's side of the display (gfx/loading_screen.h). Two threads set the frame buffer: the display
++// queue's callback with the game's frames, and the animation's thread with a buffer of its own. g_flip_mutex orders
++// them; g_game_held says the animation has the screen and the callback leaves it there. A game buffer is handed back to
++// GXM only after a vblank in which another buffer latched, held or not, so it is never drawn into while on screen.
++platform::Mutex g_flip_mutex;
++bool g_game_held = false;          // under g_flip_mutex
++bool g_animation_shown = false;    // under g_flip_mutex: the animation's buffer was set last
++void* g_game_front = nullptr;      // under g_flip_mutex: the game's buffer set last
++uint32_t g_game_flips = 0;         // under g_flip_mutex
++std::atomic<uint32_t> g_presents{0};          // the game's frames that reached present()
++std::atomic<bool> g_dialog_frame{false};      // the last one had a system dialog over it
++
+ void display_callback(const void* data) {
+     const auto* d = static_cast<const DisplayData*>(data);
+     if (g_screen_dark.load(std::memory_order_relaxed)) {
+@@ -685,8 +706,16 @@ void display_callback(const void* data) {
+         note_flip(uint32_t(sceDisplayGetVcount()) - uint32_t(std::max(0, d->vsync - 1)), d->vsync);
+         return;
+     }
+-    const SceDisplayFrameBuf fb = frame_buf(d->address, kDisplayStride, kDisplayWidth, kDisplayHeight);
+-    sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++    {
++        std::lock_guard<platform::Mutex> lock(g_flip_mutex);
++        if (!g_game_held) {
++            const SceDisplayFrameBuf fb = frame_buf(d->address, kDisplayStride, kDisplayWidth, kDisplayHeight);
++            sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++            g_game_front = d->address;
++            g_animation_shown = false;
++            g_game_flips++;
++        }
++    }
+     // GXM hands the previous buffer back for rendering when this returns, so it must not
+     // return before the new buffer has latched, even without pacing: else a fast present
+     // renders into the buffer still being scanned out.
+@@ -722,6 +751,14 @@ public:
+         back_ = (back_ + 1) % kDisplayBuffers;
+     }
+     ~GxmDevice() override { shutdown(); }
++    // A frame buffer beside the display ring's, opaque black, for the loading animation.
++    void* animation_buffer() {
++        if (!animation_data_) {
++            animation_data_ = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size_t(4) * kDisplayStride * kDisplayHeight);
++            if (animation_data_) std::fill_n(static_cast<uint32_t*>(animation_data_), kDisplayStride * kDisplayHeight, 0xff000000u);
++        }
++        return animation_data_;
++    }
+ 
+     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
+     std::unique_ptr<Texture> create_cubemap(const TextureDesc& desc, const CubeReader& read) override;
+@@ -982,6 +1019,7 @@ private:
+ 
+     // Display.
+     void* display_data_[kDisplayBuffers] = {};
++    void* animation_data_ = nullptr;
+     SceGxmColorSurface display_surface_[kDisplayBuffers];
+     SceGxmSyncObject* display_sync_[kDisplayBuffers] = {};
+     void* display_depth_data_ = nullptr;
+@@ -1704,6 +1742,7 @@ void GxmDevice::shutdown() {
+         end_scene();
+         sceGxmFinish(ctx_);
+     }
++    gxm::stop_loading_screen();
+     if (gxm_up_) sceGxmDisplayQueueFinish();
+     // Patched programs first, then registrations, then the patcher.
+     for (ProgramRelease& r : program_releases_) release_programs(r);
+@@ -1932,7 +1971,8 @@ size_t GxmDevice::query_kernel_cdram_free() const {
+     std::memset(&fm, 0, sizeof fm);
+     fm.size = sizeof fm;
+     size_t kfree = SIZE_MAX;
+-    if (sceKernelGetFreeMemorySize(&fm) >= 0) kfree = gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
++    if (sceKernelGetFreeMemorySize(&fm) >= 0)
++        kfree = gxm::clamp_kernel_free_bytes(uint32_t(fm.size_cdram)) + lent_cdram::bytes.load(std::memory_order_acquire);
+     if (heaps_[0]) {
+         const size_t cap_rem = heaps_[0]->cap_remaining();
+         if (cap_rem != SIZE_MAX) kfree = std::min(kfree, cap_rem);
+@@ -1994,6 +2034,20 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback,
          }
          if (p) return record(p, 0);
      } else {
@@ -4259,6 +5290,269 @@ index 5b0e3fb..4983744 100644
          if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) return record(p, heap);
      }
      if (fallback && heap == 0) {
+@@ -4771,6 +4825,8 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
+ // --- frame -----------------------------------------------------------------------------------
+ 
+ void GxmDevice::present(int vsync) {
++    g_dialog_frame.store(g_common_dialog_active || trophy::is_setup_running(), std::memory_order_relaxed);
++    g_presents.fetch_add(1, std::memory_order_release);
+     // The back buffer gets a scene even if nothing drew into it this frame, so the display
+     // queue's synchronisation sees it written. The renderer's target and viewport stay.
+     GxmTexture *c = color_, *d = depth_;
+@@ -5361,7 +5417,8 @@ FreeMemory free_memory() {
+     std::memset(&fm, 0, sizeof fm);
+     fm.size = sizeof fm;
+     if (sceKernelGetFreeMemorySize(&fm) >= 0) {
+-        f.kernel_cdram = clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
++        f.kernel_cdram =
++            clamp_kernel_free_bytes(uint32_t(fm.size_cdram)) + lent_cdram::bytes.load(std::memory_order_acquire);
+         f.kernel_user = clamp_kernel_free_bytes(uint32_t(fm.size_user));
+     }
+     f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
+@@ -5420,6 +5477,122 @@ double take_gpu_wait_seconds() {
+ 
+ void set_common_dialog_active(bool active) { g_common_dialog_active = active; }
+ 
++namespace {
++
++loading_screen::Strip g_strip;
++uint32_t* g_animation = nullptr;
++platform::NativeThread g_animation_thread;
++std::atomic<bool> g_animation_stop{false};
++
++// Every vblank: what to show (loading_screen::Director), and the animation's next picture, drawn right after the vblank
++// begins, above where the scan is by the time it gets there.
++void animate_loading() {
++    using namespace loading_screen;
++    const Strip& s = g_strip;
++    uint32_t* const out = g_animation + size_t(s.y) * kDisplayStride + s.x;
++    std::vector<uint32_t> under(size_t(s.w) * s.h);  // the game's picture, darkened, under the animation's
++    std::vector<uint32_t> row(kDisplayWidth);
++    Director director;
++    Show shown = Show::Game;  // what the buffer holds
++    double started = 0, last = platform::now();
++    uint32_t picture = ~0u, times[2] = {0, 0};
++    double seconds[2] = {0, 0};
++    while (!g_animation_stop.load(std::memory_order_acquire)) {
++        sceDisplayWaitVblankStart();
++        const double now = platform::now(), dt = now - last;
++        last = now;
++        const Show want = director.tick(dt, g_presents.load(std::memory_order_acquire), icon_drawn.load(std::memory_order_relaxed),
++                                        scene_covered.load(std::memory_order_relaxed), g_dialog_frame.load(std::memory_order_relaxed));
++        bool on_screen;
++        uint32_t flips;
++        const void* front;
++        {
++            std::lock_guard<platform::Mutex> lock(g_flip_mutex);
++            // Not Full: the game's next flip takes the screen, and until then the animation goes on.
++            g_game_held = want == Show::Full && g_animation_shown;
++            on_screen = g_animation_shown, flips = g_game_flips, front = g_game_front;
++        }
++        if ((want == Show::Full && (!on_screen || shown == Show::Over)) || (want == Show::Over && !on_screen)) {
++            // Take the screen: a whole picture first, then the flip.
++            if (want == Show::Over && !front) continue;
++            if (want == Show::Full) {
++                std::fill_n(g_animation, size_t(kDisplayStride) * kDisplayHeight, 0xff000000u);
++            } else {
++                // The game's last picture. It stays in place until another frame is flipped, which the count shows.
++                for (int y = 0; y < kDisplayHeight; y++) {
++                    std::memcpy(row.data(), static_cast<const uint32_t*>(front) + size_t(y) * kDisplayStride, kDisplayWidth * 4);
++                    for (uint32_t& p : row) p = 0xff000000u | ((p >> 1) & 0x7f7f7fu);
++                    std::memcpy(g_animation + size_t(y) * kDisplayStride, row.data(), kDisplayWidth * 4);
++                    if (uint32_t(y) >= s.y && uint32_t(y) < s.y + s.h)
++                        std::memcpy(&under[size_t(uint32_t(y) - s.y) * s.w], &row[s.x], s.w * 4);
++                }
++            }
++            if (!on_screen) started = now;  // from one to the other it goes on
++            picture = uint32_t((now - started) * 1000.0 / s.ms) % s.count, shown = want;
++            s.draw(picture, out, kDisplayStride, want == Show::Full ? nullptr : under.data());
++            std::lock_guard<platform::Mutex> lock(g_flip_mutex);
++            if (want == Show::Over && g_game_flips != flips) continue;  // the game goes on
++            const SceDisplayFrameBuf fb = frame_buf(g_animation, kDisplayStride, kDisplayWidth, kDisplayHeight);
++            if (sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0) continue;
++            g_animation_shown = true;
++            g_game_held = want == Show::Full;
++            times[want == Show::Over]++;
++            continue;
++        }
++        if (!on_screen) {
++            shown = Show::Game;
++            continue;
++        }
++        // On screen, or left there until the game's next flip: keep it moving.
++        seconds[shown == Show::Over] += dt;
++        const uint32_t at = uint32_t((now - started) * 1000.0 / s.ms) % s.count;
++        if (at == picture) continue;
++        picture = at;
++        s.draw(at, out, kDisplayStride, shown == Show::Full ? nullptr : under.data());
++    }
++    {
++        std::lock_guard<platform::Mutex> lock(g_flip_mutex);
++        g_game_held = false;
++    }
++    RLOG("gxm", "loading animation: %u times alone for %.1f s, %u times over the game for %.1f s", times[0], seconds[0],
++         times[1], seconds[1]);
++}
++
++}  // namespace
++
++bool start_loading_screen(const std::string& path) {
++    if (g_animation || g_screen_dark.load(std::memory_order_relaxed)) return false;
++    std::vector<uint8_t> file;
++    if (FILE* f = std::fopen(path.c_str(), "rb")) {
++        uint8_t part[4096];
++        for (size_t n; (n = std::fread(part, 1, sizeof part, f)) > 0;) file.insert(file.end(), part, part + n);
++        std::fclose(f);
++    }
++    if (!g_strip.parse(std::move(file), kDisplayWidth - 48, kDisplayHeight - 48)) {
++        RWARN("gxm", "loading animation: %s is missing or not a strip of pictures", path.c_str());
++        return false;
++    }
++    auto* dev = static_cast<GxmDevice*>(gfx::device());
++    g_animation = dev ? static_cast<uint32_t*>(dev->animation_buffer()) : nullptr;
++    if (!g_animation) return false;
++    g_animation_stop.store(false, std::memory_order_release);
++    if (!g_animation_thread.start("radical_loading", animate_loading, 64 * 1024, platform::NativeThread::Priority::High,
++                                  platform::NativeThread::Affinity::Core1)) {
++        RWARN("gxm", "loading animation: thread start failed");
++        g_animation = nullptr;
++        return false;
++    }
++    RLOG("gxm", "loading animation: %u pictures of %u ms, %ux%u", g_strip.count, g_strip.ms, g_strip.w, g_strip.h);
++    return true;
++}
++
++void stop_loading_screen() {
++    if (!g_animation) return;
++    g_animation_stop.store(true, std::memory_order_release);
++    g_animation_thread.join();
++    g_animation = nullptr;
++}
++
+ void pack_rgba4444(const uint8_t* rgba, size_t pixels, uint16_t* out) {
+     for (size_t i = 0; i < pixels; i++, rgba += 4) {
+         auto q = [](uint8_t v) { return uint16_t((v * 15 + 127) / 255); };
+diff --git a/runtime/gfx/gxm/gxm.h b/runtime/gfx/gxm/gxm.h
+index c0fff4b..44ba733 100644
+--- a/runtime/gfx/gxm/gxm.h
++++ b/runtime/gfx/gxm/gxm.h
+@@ -176,6 +176,11 @@ void set_precompiled_cache_dir(const std::string& dir);
+ Device* boot_device(void (*clear_failed)(Device*));
+ // Before the first GXM scene only. Presents an opaque 960x544 RGBA image from CPU memory.
+ void present_boot_frame(const uint32_t* pixels);
++// The game's loading animation, shown by a thread of its own while the game's thread loads (gfx/loading_screen.h):
++// `path` is its strip of pictures. Needs the device up and 2 MiB of CDRAM; false (and nothing changes) without them.
++// stop_loading_screen() ends it and joins the thread; the device's shutdown does too.
++bool start_loading_screen(const std::string& path);
++void stop_loading_screen();
+ // Validates a per-title pack or builds one from resumable runtime cache entries.
+ // The callback runs on the boot thread, only while rebuilding. False aborts setup.
+ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
+diff --git a/runtime/gfx/loading_screen.h b/runtime/gfx/loading_screen.h
+new file mode 100644
+index 0000000..2653d41
+--- /dev/null
++++ b/runtime/gfx/loading_screen.h
+@@ -0,0 +1,99 @@
++// A game's own loading animation, kept moving while the game's thread is busy loading: the game moves it from its frames,
++// so on a console, where one frame of a level load takes seconds, it stands still. The renderer says when the game's
++// loading icon is drawn and when an opaque panel hides the scene (render/ui.cpp, RADICAL_LOADING_ICON and
++// RADICAL_UI_OPAQUE); the device's thread (gxm/loading_screen.cpp) asks Director what to show and draws Strip's pictures.
++// Nothing here touches a device: tests/ and the PC can run it.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace radical::gfx::loading_screen {
++
++// What the renderer saw in the frame it draws; the game's thread writes, the device's thread reads.
++inline std::atomic<bool> icon_drawn{false};
++inline std::atomic<bool> scene_covered{false};
++
++// The pictures: "HLA1", u32 count, ms a picture, x, y, width, height on the 960x544 screen, then width*height bytes of
++// white over the background for each.
++struct Strip {
++    uint32_t count = 0, ms = 0, x = 0, y = 0, w = 0, h = 0;
++    std::vector<uint8_t> bytes;
++
++    bool parse(std::vector<uint8_t> file, uint32_t screen_w, uint32_t screen_h) {
++        uint32_t v[6];
++        if (file.size() < 28 || std::memcmp(file.data(), "HLA1", 4) != 0) return false;
++        std::memcpy(v, file.data() + 4, sizeof v);
++        if (v[0] == 0 || v[0] > 256 || v[1] == 0 || v[1] > 10000 || v[4] == 0 || v[5] == 0 || v[4] > screen_w ||
++            v[5] > screen_h || v[2] > screen_w - v[4] || v[3] > screen_h - v[5] ||
++            file.size() != 28 + size_t(v[0]) * v[4] * v[5])
++            return false;
++        count = v[0], ms = v[1], x = v[2], y = v[3], w = v[4], h = v[5];
++        bytes = std::move(file);
++        return true;
++    }
++    const uint8_t* picture(uint32_t i) const { return bytes.data() + 28 + size_t(i % count) * w * h; }
++
++    // Picture i at `out` (RGBA8, `stride` pixels a row), over `under` (w*h pixels) or over black.
++    void draw(uint32_t i, uint32_t* out, size_t stride, const uint32_t* under) const {
++        const uint8_t* a = picture(i);
++        for (uint32_t row = 0; row < h; row++, out += stride) {
++            for (uint32_t col = 0; col < w; col++, a++) {
++                const uint32_t t = *a, u = under ? under[size_t(row) * w + col] : 0;
++                uint32_t p = 0xff000000u;
++                for (int s = 0; s < 24; s += 8) p |= (t + ((u >> s) & 255) * (255 - t) / 255) << s;
++                out[col] = p;
++            }
++        }
++    }
++};
++
++// What the screen shows. Game: the game's frames. Full: the animation alone on black, the game's frames held back.
++// Over: the game's last frame, darkened, with the animation in the same place, until its next one.
++enum class Show : uint8_t { Game, Full, Over };
++
++// Decides it, once a tick (a vblank).
++class Director {
++public:
++    static constexpr double kStallCovered = 0.3;  // a black screen this long without a frame gets the animation
++    static constexpr double kStall = 1.5;         // a picture that stands still this long gets it on top
++    static constexpr double kFast = 0.2;          // a frame shorter than this isn't loading
++    static constexpr int kFastFrames = 10;        // this many in a row end the full animation
++    static constexpr int kMaxHeldFrames = 40;     // the game's frames are never held back longer than this after its icon
++
++    // dt: since the last tick; presents: the game's frames so far; dialog: a system dialog draws over the game's frames.
++    Show tick(double dt, uint32_t presents, bool icon, bool covered, bool dialog) {
++        dt = std::clamp(dt, 0.0, 0.1);  // the time the app was suspended is no stall
++        since_ += dt;
++        const bool boot = presents == 0;
++        if (presents != seen_) {
++            const uint32_t n = presents - seen_;
++            fast_ = since_ < kFast ? fast_ + int(n) : 0;
++            held_ = show_ == Show::Full && !icon ? held_ + int(n) : 0;
++            since_ = 0;
++            seen_ = presents;
++            if (show_ == Show::Over) show_ = Show::Game;
++        }
++        if (dialog) return show_ = Show::Game;
++        if (show_ == Show::Full) {
++            if (!boot && !icon && (fast_ >= kFastFrames || held_ >= kMaxHeldFrames)) show_ = Show::Game;
++        } else if (boot || icon || (covered && since_ >= kStallCovered)) {
++            show_ = Show::Full;
++            fast_ = held_ = 0;
++        } else if (!covered && since_ >= kStall) {
++            show_ = Show::Over;
++        }
++        return show_;
++    }
++
++private:
++    Show show_ = Show::Game;
++    uint32_t seen_ = 0;
++    int fast_ = 0, held_ = 0;
++    double since_ = 0;
++};
++
++}  // namespace radical::gfx::loading_screen
 diff --git a/runtime/input/input_headless.cpp b/runtime/input/input_headless.cpp
 index 486fe68..07b28c1 100644
 --- a/runtime/input/input_headless.cpp
@@ -4830,6 +6124,235 @@ index 9dbb091..5b94fa9 100644
  bool event_hash_enabled() { return event_hash_mode() != 0; }
  
  void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_col_id, int32_t target_go_id) {
+diff --git a/runtime/player/director.cpp b/runtime/player/director.cpp
+index 57049cf..902175c 100644
+--- a/runtime/player/director.cpp
++++ b/runtime/player/director.cpp
+@@ -506,10 +506,40 @@ void apply_surgical_track_binding(PlayableDirector* pd, int32_t key_id, Object*
+     }
+ }
+ 
++// A track's notification markers (TrackAsset.m_Markers, whose first field is the list of markers). They count for the
++// track's end (TrackAsset.GetEvaluationTime); a track type without a Component or GameObject binding has none
++// (NotificationUtilities.TrackTypeSupportsNotifications).
++void parse_track_notifications(PlayableDirector* pd, Il2CppObject* track_obj, bool marker_track, double* max_end) {
++    if (track_is_or_derives(track_obj, "GroupTrack") || track_is_or_derives(track_obj, "ControlTrack") ||
++        track_is_or_derives(track_obj, "PlayableTrack"))
++        return;
++    Il2CppObject* list = nullptr;
++    read_field_val(track_obj, "m_Markers", &list);
++    size_t count = 0;
++    Il2CppObject* const* slots = bindings::read_ref_list(list, count);
++    for (size_t i = 0; i < count; i++) {
++        Il2CppObject* marker = slots[i];
++        if (!marker || !track_is_or_derives(marker, "SignalEmitter")) continue;
++        PlayableDirector::NotificationState n;
++        n.marker_id = native_id(marker);
++        if (!n.marker_id) continue;
++        n.track_id = marker_track ? 0 : native_id(track_obj);
++        read_field_val(marker, "m_Time", &n.time);
++        uint8_t retroactive = 0, emit_once = 0;
++        read_field_val(marker, "m_Retroactive", &retroactive);
++        read_field_val(marker, "m_EmitOnce", &emit_once);
++        n.retroactive = retroactive != 0;
++        n.emit_once = emit_once != 0;
++        if (max_end && n.time > *max_end) *max_end = n.time;
++        pd->notifications.push_back(n);
++    }
++}
++
+ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
+     if (!track_obj) return;
+     uint8_t muted = 0;
+     read_field_val(track_obj, "m_Muted", &muted);
++    if (!muted) parse_track_notifications(pd, track_obj, false, &max_end);
+     // Unity's TrackAsset.mutedInHierarchy propagates mute from any ancestor GroupTrack, excluding the entire
+     // muted group subtree from both TimelineAsset.CalculateItemsDuration() and playable compilation.
+     if (muted && track_is_or_derives(track_obj, "GroupTrack")) return;
+@@ -575,6 +605,8 @@ void ensure_director_parsed(PlayableDirector* pd) {
+     pd->activation_tracks.clear();
+     pd->has_activation_track = false;
+     pd->animation_tracks.clear();
++    pd->notifications.clear();
++    pd->notification_time = pd->time;
+     pd->duration = 0.0;
+     Object* playable_asset = pd->playable_asset();
+     if (!playable_asset) return;
+@@ -594,17 +626,106 @@ void ensure_director_parsed(PlayableDirector* pd) {
+     read_field_val(asset, "m_DurationMode", &dur_mode);
+     read_field_val(asset, "m_FixedDuration", &fixed_dur);
+     pd->duration = timeline_asset_duration(dur_mode, fixed_dur, max_end);
++    // The marker track isn't one of the asset's tracks: its markers don't lengthen the timeline.
++    Il2CppObject* marker_track = nullptr;
++    read_field_val(asset, "m_MarkerTrack", &marker_track);
++    uint8_t markers_muted = 0;
++    if (marker_track) read_field_val(marker_track, "m_Muted", &markers_muted);
++    if (marker_track && !markers_muted) parse_track_notifications(pd, marker_track, true, nullptr);
++    for (auto& n : pd->notifications)
++        // One at the very end is sent just before it (NotificationUtilities.CreateNotificationsPlayable).
++        if (n.time >= pd->duration && n.time <= pd->duration + 2.5e-12) n.time = pd->duration;
++    std::stable_sort(pd->notifications.begin(), pd->notifications.end(),
++                     [](const auto& a, const auto& b) { return a.time < b.time; });
+     size_t bound_act = 0, bound_anim = 0;
+     for (const auto& t : pd->activation_tracks)
+         if (t.target_id) bound_act++;
+     for (const auto& t : pd->animation_tracks)
+         if (t.animator_id) bound_anim++;
+-    RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks, %zu animation tracks",
++    RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks, %zu animation tracks, %zu signals",
+          pd->game_object ? pd->game_object->name.c_str() : "?", playable_asset->name.c_str(), pd->duration, bound_act,
+-         bound_anim);
++         bound_anim, pd->notifications.size());
++}
++
++// Calls OnNotify(origin, notification, context) on the enabled scripts that receive notifications (SignalReceiver) of
++// what the notification's track is bound to.
++void send_notification(PlayableDirector* pd, const PlayableDirector::NotificationState& n) {
++    GameObject* target = nullptr;
++    if (!n.track_id) {
++        target = pd->game_object;
++    } else {
++        for (const auto& b : pd->scene_bindings)
++            if (b.key_id == n.track_id) {
++                target = resolve_activation_track_target(b.value_id ? find_object(b.value_id) : nullptr);
++                break;
++            }
++    }
++    Object* marker = find_object(n.marker_id);
++    if (!target || target->destroying || !marker || marker->destroying) return;
++    std::vector<int32_t> receivers;
++    for (Component* c : target->components)
++        if (c && c->class_id == ClassID::MonoBehaviour && !c->destroying) receivers.push_back(c->instance_id);
++    for (int32_t id : receivers) {
++        auto* mb = fast_object_cast<MonoBehaviour>(find_object(id));
++        if (!mb || mb->destroying || !mb->enabled) continue;
++        Il2CppObject* w = managed::wrapper_of(mb);
++        if (!w || !track_is_or_derives(w, "SignalReceiver")) continue;
++        const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(il2cpp::il2cpp_object_get_class(w), "OnNotify", 3);
++        Il2CppObject* emitter = managed::wrapper_of(marker);
++        if (!m || !emitter) continue;
++        uint64_t no_playable[2] = {0, 0};  // Playable.Null
++        void* args[3] = {no_playable, emitter, nullptr};
++        const std::string saved = icalls::current_phase();
++        icalls::set_phase("Timeline signal");
++        managed::invoke(m, w, args, "SignalReceiver.OnNotify");
++        icalls::set_phase(saved);
++        RLOG("director", "signal at %.3fs sent to '%s'", n.time, target->name.c_str());
++    }
+ }
+ 
+-void evaluate_director_interval(PlayableDirector* pd, double prev_time, double cur_time, bool sync = false) {
++// Timeline's TimeNotificationBehaviour.PrepareFrame: what lies between the previous playback evaluation and this one
++// (both included), once each; a loop sends the rest up to the end, then those from the start again. Going back in time
++// lets the ones after the new time be sent again.
++void send_director_notifications(PlayableDirector* pd, double cur, bool looped) {
++    if (pd->notifications.empty()) return;
++    std::vector<PlayableDirector::NotificationState> due;
++    auto in_range = [&](double from, double to, bool check_fired) {
++        if (from > to) return;
++        for (auto& n : pd->notifications) {
++            if (n.fired && (check_fired || n.emit_once)) continue;
++            if ((n.retroactive && n.time < to) || (n.time >= from && n.time <= to)) {
++                n.fired = true;
++                due.push_back(n);
++            }
++        }
++    };
++    const double prev = pd->notification_time;
++    if (looped) {
++        in_range(prev, pd->duration, true);
++        in_range(0.0, cur, false);
++    } else {
++        in_range(prev, cur, true);
++    }
++    for (auto& n : pd->notifications)
++        if (n.fired && !n.emit_once && (looped || (prev > cur && cur <= n.time))) n.fired = false;
++    pd->notification_time = cur;
++    const int32_t pd_id = pd->instance_id;
++    for (const auto& n : due) {
++        pd = live_director(pd_id);
++        if (!pd || pd->destroying) return;
++        send_notification(pd, n);
++    }
++}
++
++// A graph that starts playing (TimeNotificationBehaviour.OnGraphStart).
++void restart_notifications(PlayableDirector* pd, bool new_graph) {
++    for (auto& n : pd->notifications)
++        if (new_graph || (n.time > pd->time && !n.emit_once)) n.fired = false;
++    pd->notification_time = pd->time;
++}
++
++void evaluate_director_interval(PlayableDirector* pd, double prev_time, double cur_time, bool sync = false,
++                                bool looped = false) {
+     if (!pd || pd->destroying) return;
+     const int32_t pd_id = pd->instance_id;
+     ensure_director_parsed(pd);
+@@ -637,6 +758,9 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
+         if (!pd || pd->destroying) return;
+     }
+     evaluate_animation_tracks(pd, cur_time, sync);
++    // Evaluate() sends none; a playing graph's are sent once the evaluation is over.
++    pd = live_director(pd_id);
++    if (pd && !pd->destroying && !sync && pd->play_state == 1) send_director_notifications(pd, cur_time, looped);
+ }
+ 
+ namespace {
+@@ -876,7 +1000,8 @@ void director_play(PlayableDirector* pd) {
+     ensure_director_parsed(pd);
+     // Play() makes the graph when there is none; one that exists (paused, or from RebuildGraph) is kept, with its
+     // root speed. Flush any ClearGenericBinding deferred from an earlier graph before starting a fresh one.
+-    if (!pd->graph_active) {
++    const bool fresh_graph = !pd->graph_active;
++    if (fresh_graph) {
+         if (pd->bindings_stale_on_stop) {
+             director_rebind_outputs(pd);
+             pd = live_director(pd_id);
+@@ -891,6 +1016,7 @@ void director_play(PlayableDirector* pd) {
+     // director's stopped event: tests/conformance timeline-chain) or after it.
+     pd->hold_pass = g_director_pass + 1;
+     pd->time = pd->initial_time;
++    restart_notifications(pd, fresh_graph);
+     pd->time_dirty = false;
+     pd->eval_done = false;
+     pd->end_evaluated = false;
+@@ -1048,11 +1174,12 @@ void director_advance_impl(PlayableDirector* pd, double dt, std::vector<AutoStop
+     if (dur > 0.0 && pd->wrap_mode == 1) {  // Loop, both ways
+         pd->eval_done = false;
+         pd->end_evaluated = false;
+-        if (pd->time >= dur || (delta < 0.0 && pd->time < 0.0)) {
++        const bool looped = pd->time >= dur;
++        if (looped || (delta < 0.0 && pd->time < 0.0)) {
+             pd->time = std::fmod(pd->time, dur);
+             if (pd->time < 0.0) pd->time += dur;
+         }
+-        evaluate_director_interval(pd, prev, pd->time);
++        evaluate_director_interval(pd, prev, pd->time, false, looped);
+         return;
+     }
+     if (delta < 0.0 && pd->time < 0.0) pd->time = 0.0;  // Hold and None: a negative speed stops at the start
+diff --git a/runtime/player/director.h b/runtime/player/director.h
+index 1fc5cf1..d441456 100644
+--- a/runtime/player/director.h
++++ b/runtime/player/director.h
+@@ -133,6 +133,17 @@ public:
+         std::vector<std::vector<AnimationClipState>> layers;
+     };
+     std::vector<AnimationTrackState> animation_tracks;
++
++    // The markers that are notifications (Timeline's SignalEmitter) of the tracks and of the asset's marker track, in
++    // time order, and the time of the last playback evaluation (TimeNotificationBehaviour).
++    struct NotificationState {
++        double time = 0.0;
++        int32_t marker_id = 0;
++        int32_t track_id = 0;  // 0: the asset's marker track, which notifies the director's own GameObject
++        bool retroactive = false, emit_once = false, fired = false;
++    };
++    std::vector<NotificationState> notifications;
++    double notification_time = 0.0;
+ };
+ 
+ RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
 diff --git a/runtime/player/first_use.cpp b/runtime/player/first_use.cpp
 index 41f7dc0..e165afe 100644
 --- a/runtime/player/first_use.cpp
@@ -4846,10 +6369,18 @@ index 41f7dc0..e165afe 100644
  
  // ---- The trace -------------------------------------------------------------------------------------------------
 diff --git a/runtime/player/player.cpp b/runtime/player/player.cpp
-index 5db5eb2..666f106 100644
+index 5db5eb2..708a2cf 100644
 --- a/runtime/player/player.cpp
 +++ b/runtime/player/player.cpp
-@@ -1283,6 +1283,30 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
+@@ -50,6 +50,7 @@
+ #include "physics3d/world.h"
+ #endif
+ #include "player/active.h"
++#include "animation/read_ahead.h"
+ #include "player/first_use.h"
+ #include "player/player_loop.h"
+ #include "player/player_internal.h"
+@@ -1283,6 +1284,30 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
      if (has_local_saved) icalls::set_phase(local_saved);
  }
  
@@ -4880,7 +6411,7 @@ index 5db5eb2..666f106 100644
  void render_cameras(const std::string& where) {
      // Rendering is runtime/render's (render::render_frame): cameras that render into a texture
      // first, then the rest, each group by depth. Per camera it calls back here for Unity's
-@@ -1295,6 +1319,7 @@ void render_cameras(const std::string& where) {
+@@ -1295,6 +1320,7 @@ void render_cameras(const std::string& where) {
          if (c->enabled && c->game_object && !c->destroying && !c->game_object->destroying &&
              active_in_hierarchy(c->game_object))
              cams.push_back(c);
@@ -4888,7 +6419,7 @@ index 5db5eb2..666f106 100644
      // A script may destroy the camera (DestroyImmediate(GetComponent<Camera>()) clears game_object) or its
      // GameObject mid-loop: the camera's remaining messages are then dropped, as Unity stops rendering that camera.
      auto camera_gone = [](Camera* cam) {
-@@ -1487,6 +1512,8 @@ void render_cameras(const std::string& where) {
+@@ -1487,6 +1513,8 @@ void render_cameras(const std::string& where) {
          if (icalls::phase_generation() != phase_gen) icalls::set_phase(phase);
      };
      render::render_frame_cameras(cams, hooks, where);
@@ -4897,7 +6428,7 @@ index 5db5eb2..666f106 100644
  }
  
  void probe_progress(const std::string& when) { report::probe(when); }
-@@ -3576,6 +3603,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
+@@ -3576,6 +3604,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                      dc->culling_mask = sc->culling_mask;
                      dc->allow_hdr = sc->allow_hdr;
                      dc->rendering_path = sc->rendering_path;
@@ -4906,7 +6437,7 @@ index 5db5eb2..666f106 100644
                      dc->field_of_view = sc->field_of_view;
                      dc->aspect = sc->aspect;
                      dc->use_physical_properties = sc->use_physical_properties;
-@@ -3892,6 +3921,16 @@ void destroy_immediate(Object* obj) {
+@@ -3892,6 +3922,16 @@ void destroy_immediate(Object* obj) {
          auto* root = static_cast<GameObject*>(obj);
          std::vector<GameObject*> tree;
          collect_hierarchy(root, tree);
@@ -4923,7 +6454,38 @@ index 5db5eb2..666f106 100644
          std::vector<int32_t> tree_ids;
          std::vector<MonoBehaviour*> scripts_in_tree;
          tree_ids.reserve(tree.size());
-@@ -5390,6 +5429,35 @@ int run(const Options& options) {
+@@ -4347,6 +4387,30 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+         return stats;
+     }
+     if (g_unloading_unused) return stats;
++    // A game may ask again and again in one scene change (Have a Nice Death: four or five times, 1.7 s each on the
++    // Vita, the later ones finding nothing). Assets fall out of use when something is destroyed: with next to nothing
++    // gone since the last pass, moments ago, another finds no more, however much was loaded in between (there, 0 to 2
++    // assets of 70,000 after a level's 25,000 new objects). RADICAL_UNLOAD_REPEATS=1 runs them all.
++    static const bool repeats = env_switch("RADICAL_UNLOAD_REPEATS", false);
++    static uint64_t last_epoch = 0;
++    static size_t last_objects = 0;
++    static double last_end = -1e9;
++    if (!repeats && platform::now() - last_end < 30.0) {
++        const uint64_t gone = object_retire_epoch() - last_epoch;
++        const size_t now = live_object_count(), made = now > last_objects ? now - last_objects : 0;
++        if (gone < 200) {
++            RLOG("assets", "UnloadUnusedAssets(%s): skipped, %llu objects gone and %zu more since the last one",
++                 where ? where : "script", static_cast<unsigned long long>(gone), made);
++            return stats;
++        }
++    }
++    struct Done {
++        ~Done() {
++            last_epoch = object_retire_epoch();
++            last_objects = live_object_count();
++            last_end = platform::now();
++        }
++    } done;
+     g_unloading_unused = true;
+     struct Guard {
+         ~Guard() { g_unloading_unused = false; }
+@@ -5390,6 +5454,35 @@ int run(const Options& options) {
              player_loop::run_to(player_loop::Native::FinishFrameRendering);
              render_cameras(where);
          }
@@ -4959,6 +6521,14 @@ index 5db5eb2..666f106 100644
          player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
          {
              static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
+@@ -5464,6 +5557,7 @@ int run(const Options& options) {
+ #ifdef RADICAL_PHYSICS3D
+     physics3d::shutdown();
+ #endif
++    anim::read_ahead_shutdown();
+     first_use::shutdown();
+     stats::run_end();
+     state_hash::shutdown();
 diff --git a/runtime/player/player.h b/runtime/player/player.h
 index 9d4501d..fdbef48 100644
 --- a/runtime/player/player.h
@@ -5251,7 +6821,7 @@ index 356bc75..44a55cb 100644
  }
  
 diff --git a/runtime/player/stats.cpp b/runtime/player/stats.cpp
-index 869c231..dda812e 100644
+index 869c231..0fb8fb8 100644
 --- a/runtime/player/stats.cpp
 +++ b/runtime/player/stats.cpp
 @@ -54,8 +54,12 @@
@@ -5277,7 +6847,57 @@ index 869c231..dda812e 100644
      log_kernel_objects(when);
      // A figure that can't be read is logged as "unavailable", never as 0 MiB.
      auto figure = [](bool ok, double bytes) {
-@@ -1188,6 +1195,7 @@ void frame_end(int frame, double work_seconds) {
+@@ -1114,12 +1121,16 @@ namespace {
+ // RADICAL_PROFILE_WINDOW=<first>-<last> (with RADICAL_PROFILE=1): profile-window.tsv beside frames.tsv holds the
+ // counters' calls and times over those frames alone, so a steady stretch (a fight, past its loads) can be read without
+ // start-up or the slow-frame breakdowns' bias toward slow frames. Frames over RADICAL_PROFILE_WINDOW_MAX_MS (default
+-// 100) are left out as load stalls.
++// 100) are left out as load stalls. With RADICAL_PROFILE_WINDOW_MIN_MS so are the frames under it and those without a
++// FixedUpdate (a menu): what the slow moments of play spend. The file is written anew every kWindowEvery of the frames
++// that count, for a game that ends before <last>.
++constexpr int kWindowEvery = 500;
+ struct ProfileWindow {
+     int first = -1, last = -1;
+     bool begun = false, written = false;
+     int frames = 0, excluded = 0;
+-    double work_ms = 0, max_ms = 100;
++    double work_ms = 0, max_ms = 100, min_ms = 0;
++    int steps = 0;  // state.fixed_steps at the last frame
+ };
+ ProfileWindow& profile_window() {
+     static ProfileWindow w = [] {
+@@ -1130,6 +1141,7 @@ ProfileWindow& profile_window() {
+             r.first = a;
+             r.last = b;
+             if (const char* m = std::getenv("RADICAL_PROFILE_WINDOW_MAX_MS"); m && std::atof(m) > 0) r.max_ms = std::atof(m);
++            if (const char* m = std::getenv("RADICAL_PROFILE_WINDOW_MIN_MS")) r.min_ms = std::atof(m);
+         } else if (v && *v) {
+             RWARN("profile", "RADICAL_PROFILE_WINDOW=%s isn't <first>-<last> (frames, first > 0): no window profile", v);
+         }
+@@ -1149,15 +1161,19 @@ void profile_window_frame(int frame, float ms) {
+         w.begun = true;
+         if (frame == w.first - 1) return;
+     }
+-    if (ms > w.max_ms) {
++    const bool stepped = int(state.fixed_steps) != w.steps;
++    w.steps = int(state.fixed_steps);
++    bool write = frame >= w.last;
++    if (ms > w.max_ms || ms < w.min_ms || (w.min_ms > 0 && !stepped)) {
+         profile::window_exclude_frame();
+         w.excluded++;
+     } else {
+         w.frames++;
+         w.work_ms += ms;
++        write = write || w.frames % kWindowEvery == 0;
+     }
+-    if (frame < w.last) return;
+-    w.written = true;
++    if (!write) return;
++    w.written = frame >= w.last;
+     std::string path = g_frames_path;
+     const size_t slash = path.find_last_of("/\\");
+     path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "profile-window.tsv";
+@@ -1188,6 +1204,7 @@ void frame_end(int frame, double work_seconds) {
                   mib(double(gc_used)), gc_used < g_last_gc_used ? " (a collection ran)" : "");
          else
              RLOG("stats", "slow frame %d: %.1f ms; GC used unavailable", frame, ms);
@@ -5285,7 +6905,7 @@ index 869c231..dda812e 100644
      }
      if (ms >= kThreadMs && frame > 0 && g_thread_lines < kThreadLines) {
          const std::string threads = platform::thread_report();
-@@ -1274,6 +1282,7 @@ void frame_end(int frame, double work_seconds) {
+@@ -1274,6 +1291,7 @@ void frame_end(int frame, double work_seconds) {
              if (frame == 0) serialize::BlockCache::shrink_after_startup();
          }
      serialize::BlockCache::end_shared_frame();
@@ -5293,6 +6913,51 @@ index 869c231..dda812e 100644
      if (g_window_first < 0) g_window_first = frame;
      g_window.push_back(ms);
      if (frame >= kSkipFrames) g_all.push_back(ms);
+diff --git a/runtime/player/timing.cpp b/runtime/player/timing.cpp
+index b886a08..0e27438 100644
+--- a/runtime/player/timing.cpp
++++ b/runtime/player/timing.cpp
+@@ -57,6 +57,16 @@ int64_t to_ticks(double seconds) {
+     return std::fabs(x - whole) < 1e-6 ? int64_t(whole) : int64_t(x);
+ }
+ double from_ticks(int64_t ticks) { return double(ticks) / double(kTicksPerSecond); }
++// maximumDeltaTime, or RADICAL_MAX_DELTA's seconds if they are fewer: a frame that takes longer slows the game down for
++// its length instead of asking the next one for more fixed steps, which make that one long too.
++double maximum_delta() {
++    static const double cap = [] {
++        const char* e = std::getenv("RADICAL_MAX_DELTA");
++        return e ? std::atof(e) : 0.0;
++    }();
++    return cap > 0 ? std::min(cap, double(state.maximum_delta_time)) : double(state.maximum_delta_time);
++}
++
+ // state.time and state.fixed_time always hold a whole number of ticks (or a value a test wrote): read them back.
+ int64_t ticks_of(double seconds) { return std::llround(seconds * double(kTicksPerSecond)); }
+ 
+@@ -216,12 +226,12 @@ void advance_frame_time(int frame, float dt, int64_t ticks) {
+         // Unity 2020 rounds each product once, then accumulates it in double.
+         // Even a sub-tick difference can flip a strict elapsed-time comparison.
+         state.delta_time = dt * state.time_scale;
+-        if (!g_capture_frame) state.delta_time = std::min(state.delta_time, state.maximum_delta_time);
++        if (!g_capture_frame) state.delta_time = std::min(state.delta_time, float(maximum_delta()));
+         state.time += double(state.delta_time);
+     } else {
+         const int64_t unscaled = ticks >= 0 ? ticks : to_ticks(dt);
+         int64_t scaled = int64_t(double(unscaled) * double(state.time_scale));
+-        if (!g_capture_frame) scaled = std::min(scaled, to_ticks(state.maximum_delta_time));
++        if (!g_capture_frame) scaled = std::min(scaled, to_ticks(maximum_delta()));
+         state.delta_time = float(from_ticks(scaled));
+         state.time = from_ticks(ticks_of(state.time) + scaled);
+     }
+@@ -259,7 +269,7 @@ bool step_fixed_time() {
+     // (including fixedDeltaTime > maximumDeltaTime, since step 1 starts at 0) while capping a
+     // shrunk-step catch-up burst to maximumDeltaTime + one step per frame.
+     // Deterministic time doesn't cap the frame's delta, so neither does it cap the catch-up.
+-    if (!g_capture_frame && g_frame_fixed_elapsed > to_ticks(state.maximum_delta_time)) return false;
++    if (!g_capture_frame && g_frame_fixed_elapsed > to_ticks(maximum_delta())) return false;
+     // The first fixed step runs at time 0. Every subsequent step evaluates
+     // state.fixed_time + current state.fixed_delta_time so changing Time.fixedDeltaTime (e.g.
+     // scaling it with Time.timeScale during a hit-stop) takes effect immediately rather than
 diff --git a/runtime/render/camera.h b/runtime/render/camera.h
 index a9a0975..f54b937 100644
 --- a/runtime/render/camera.h
@@ -5440,8 +7105,64 @@ index d9614e4..a0b7630 100644
          for (const serialize::ObjectInfo& info : f->objects()) {
              if (f->object_class_id(info) != serialize::unity::Shader::kClassId) continue;
              serialize::ObjectHandle h{f, &info};
+diff --git a/runtime/render/program_source.cpp b/runtime/render/program_source.cpp
+index 3f29dd9..31d9969 100644
+--- a/runtime/render/program_source.cpp
++++ b/runtime/render/program_source.cpp
+@@ -2,7 +2,9 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <iterator>
++#include <map>
+ #include <set>
+ #include <unordered_map>
+ 
+@@ -107,12 +109,29 @@ bool read_file(const std::string& path, size_t limit, std::string& out) {
+ struct Folder {
+     std::string dir;  // with its trailing '/', or empty
+     size_t files_read = 0;
++    std::string pack;  // cg-sources.pack: every file in one, since on the console opening a file takes tens of ms
++    std::map<std::string, std::pair<size_t, size_t>> packed;  // name: offset and size in it
+     size_t bytes_read = 0;
+ };
+ 
++// cg-sources.pack: "<name>\t<size>\n" and the file's bytes, for each file (tools/build_vita.sh writes it). Optional.
++bool read_source_pack(Folder& f) {
++    if (!read_file(f.dir + "cg-sources.pack", size_t(16) << 20, f.pack)) return true;
++    for (size_t at = 0; at < f.pack.size();) {
++        const size_t tab = f.pack.find('\t', at), nl = f.pack.find('\n', at);
++        if (tab == std::string::npos || nl == std::string::npos || tab > nl) return false;
++        const size_t size = std::strtoul(f.pack.c_str() + tab + 1, nullptr, 10);
++        if (size > kMaxSource || size > f.pack.size() - nl - 1) return false;
++        f.packed[f.pack.substr(at, tab - at)] = {nl + 1, size};
++        at = nl + 1 + size;
++    }
++    return true;
++}
++
+ bool read_in_folder(void* ctx, const std::string& name, std::string& out) {
+     Folder* folder = static_cast<Folder*>(ctx);
+-    if (!read_file(folder->dir + name, kMaxSource, out)) return false;
++    if (const auto it = folder->packed.find(name); it != folder->packed.end()) out = folder->pack.substr(it->second.first, it->second.second);
++    else if (!read_file(folder->dir + name, kMaxSource, out)) return false;
+     folder->files_read++;
+     folder->bytes_read += out.size();
+     return true;
+@@ -359,6 +378,10 @@ bool load_cg_programs(const std::string& manifest, std::string& error) {
+     size_t slash = manifest.find_last_of("/\\");
+     if (slash != std::string::npos) folder.dir = manifest.substr(0, slash + 1);
+     else if (size_t colon = manifest.find(':'); colon != std::string::npos) folder.dir = manifest.substr(0, colon + 1);
++    if (!read_source_pack(folder)) {
++        error = folder.dir + "cg-sources.pack is damaged";
++        return false;
++    }
+     std::vector<CgProgram> programs;
+     if (!parse_cg_programs(text, read_in_folder, &folder, programs, error)) {
+         error = manifest + ": " + error;
 diff --git a/runtime/render/renderer.cpp b/runtime/render/renderer.cpp
-index 0d0b654..667ce98 100644
+index 0d0b654..7cbe1ed 100644
 --- a/runtime/render/renderer.cpp
 +++ b/runtime/render/renderer.cpp
 @@ -1,6 +1,7 @@
@@ -5452,16 +7173,41 @@ index 0d0b654..667ce98 100644
  #include <algorithm>
  #include <atomic>
  #include <cctype>
-@@ -40,6 +41,8 @@
+@@ -39,7 +40,10 @@
+ #include "render/sprite.h"
  #include "render/texture_pack.h"
  #include "render/ui.h"
++#include "gfx/loading_screen.h"
  #include "scripting/icalls.h"
 +#include "scripting/il2cpp_api.h"
 +#include "scripting/managed.h"
  #include "render/renderer_internal.h"
  
  #ifdef __vita__
-@@ -478,7 +481,7 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
+@@ -314,13 +318,21 @@ void trim_temporary_pool() {
+     }
+ }
+ 
++// RADICAL_TOP_FIRST_CAMERA=<name>: this camera's own target texture gets its top row at v = 0, like the back buffer, not
++// Unity's bottom row: a game whose shaders read that picture at 1 - y of the screen position.
++static bool top_first(const RenderTexture* rt) {
++    static const char* const name = std::getenv("RADICAL_TOP_FIRST_CAMERA");
++    return name && *name && g_current && g_current->target_texture == rt && g_current->game_object &&
++           g_current->game_object->effective_name() == name;
++}
++
+ void bind_device_target(RenderTexture* rt) {
+     gfx::Device* dev = device();
+     if (!dev) return;
+     if (rt) {
+         if (rt->released || !rt->created()) rt->create();
+         dev->set_render_target(rt->color.get(), rt->depth.get());
+-        g_target_is_texture = true;
++        g_target_is_texture = !top_first(rt);
+         g_target_rt = rt;
+     } else {
+         dev->set_render_target(nullptr, nullptr);
+@@ -478,7 +490,7 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
  // mid-frame.
  bool hdr_screen_through_temporary(const Camera* cam) {
      if (!cam || camera_hdr_format(cam) == fmt::None || !blit_material()) return false;
@@ -5470,7 +7216,7 @@ index 0d0b654..667ce98 100644
      gfx::Device* dev = device();
      if (!dev || !dev->grabs()) return false;
      int w, h;
-@@ -1331,7 +1334,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
+@@ -1331,7 +1343,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
  
  void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false) {
      const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
@@ -5479,7 +7225,7 @@ index 0d0b654..667ce98 100644
      if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
      else if (cf == 3 || fresh_depth) dev->clear(false, bg, true, 0.0f, true, 0);
      if (cf == 1) draw_skybox(dev, cam);
-@@ -1391,6 +1394,56 @@ Rect pixel_viewport() { return g_pixel_viewport; }
+@@ -1391,6 +1403,69 @@ Rect pixel_viewport() { return g_pixel_viewport; }
  
  void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
  
@@ -5533,14 +7279,81 @@ index 0d0b654..667ce98 100644
 +    cams = std::move(out);
 +}
 +
++// Whether the camera draws on the whole screen.
++static bool covers_screen_alone(const Camera* c) {
++    gfx::Device* dev = device();
++    if (!dev || (c->target_texture && !c->target_texture->is_destroyed())) return false;
++    int bw = 0, bh = 0;
++    dev->backbuffer_size(bw, bh);
++    const Rect r = camera_pixel_rect(c);
++    return int(r.x) <= 0 && int(r.y) <= 0 && int(r.width) >= bw && int(r.height) >= bh;
++}
++
++static uint64_t g_hidden_frames_skipped = 0;
++uint64_t hidden_frames_skipped() { return g_hidden_frames_skipped; }
++
  void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
      static int64_t g_render_frame_stamp = 0;
      const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
-@@ -1419,7 +1472,27 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1419,7 +1494,81 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
          if (ta != tb) return ta;
          return camera_depth_order_less(a, b);
      });
 +    order_urp_cameras(cams);
++    // Behind an opaque panel over the whole screen (a loading screen) nothing shows: once a frame drawn there put no new
++    // texture on the device and was quick (what a level's first frame loads is loaded before it is seen), the screen's
++    // cameras and the canvases under the panel draw in one frame of eight (of thirty behind a menu). Cameras into textures always draw.
++    static int hidden_left = 0;
++    WatchedUi seen = watched_ui();
++    static const bool draw_all = std::getenv("RADICAL_DRAW_BEHIND_MENUS") != nullptr;  // =1: to compare pictures
++    if (draw_all) {
++        seen.panel_camera = 0;
++        if (!seen.loading_panel) seen.panel_canvas = 0;
++    }
++    gfx::loading_screen::icon_drawn.store(seen.loading_icon, std::memory_order_relaxed);
++    gfx::loading_screen::scene_covered.store(seen.loading_panel, std::memory_order_relaxed);
++    const bool hidden = seen.panel_canvas != 0;
++    const bool skip_hidden = hidden && hidden_left > 0;
++    static int hidden_frames = 0;
++    static uint64_t skipped_before = 0;
++    if (hidden && hidden_frames++ == 0) skipped_before = g_hidden_frames_skipped;
++    if (!hidden) {
++        if (hidden_frames > 0)
++            RLOG("render", "frame %d: a panel hid the scene for %d frames; %llu of them did not draw it", g_frame,
++                 hidden_frames, (unsigned long long)(g_hidden_frames_skipped - skipped_before));
++        hidden_left = hidden_frames = 0;
++    }
++    if (skip_hidden) {
++        hidden_left--;
++        g_hidden_frames_skipped++;
++        if (!seen.loading_panel) visibility_hold_frame();
++        skip_overlays_below(seen.panel_canvas);
++        cams.erase(std::remove_if(cams.begin(), cams.end(),
++                                  [](const Camera* c) { return !c->target_texture || c->target_texture->is_destroyed(); }),
++                   cams.end());
++    }
++    // Behind an opaque panel of a camera's own canvas (the map, on black) nothing that the cameras before it draw on the
++    // screen shows: they draw in one frame of kMenuEvery.
++    constexpr int kMenuEvery = 30;
++    static int menu_frames = 0;
++    bool clear_for_menu = false;
++    if (seen.panel_camera == 0 || hidden) {
++        if (menu_frames > 0) RLOG("render", "frame %d: a menu hid the scene for %d frames", g_frame, menu_frames);
++        menu_frames = 0;
++    } else if (menu_frames++ % kMenuEvery != 0) {
++        const auto menu = std::find_if(cams.begin(), cams.end(),
++                                       [&](const Camera* c) { return c->instance_id == seen.panel_camera; });
++        if (menu != cams.end() && covers_screen_alone(*menu)) {
++            const size_t before = cams.size();
++            cams.erase(std::remove_if(cams.begin(), menu,
++                                      [](const Camera* c) { return !c->target_texture || c->target_texture->is_destroyed(); }),
++                       menu);
++            clear_for_menu = cams.size() != before;
++            if (clear_for_menu) visibility_hold_frame();
++        }
++    }
++    const uint64_t uploads_before = first_upload_count();
++    const double hidden_t0 = platform::now();
      if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
 +    // RADICAL_CAMERA_LOG=1: the cameras in drawing order, whenever the list or one's clear, mask or target changes.
 +    static const bool camera_log = std::getenv("RADICAL_CAMERA_LOG") != nullptr;
@@ -5564,7 +7377,7 @@ index 0d0b654..667ce98 100644
      if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
      if (gfx::gpu_cost::enabled()) gfx::gpu_cost::begin_frame(g_frame);
      RenderTexture* saved_active = g_active;
-@@ -1443,13 +1516,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1443,13 +1592,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              Camera* c = cams[j];
              if (!live_camera(c) || live_target(c) != nullptr) continue;
              int eff = hooks.image_effect_count ? hooks.image_effect_count(c) : 0;
@@ -5580,7 +7393,7 @@ index 0d0b654..667ce98 100644
      bool drew_to_backbuffer = false;
      auto flush_screen_accum = [&]() {
          if (screen_accum && !screen_accum->is_destroyed()) {
-@@ -1472,6 +1546,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1472,6 +1622,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              release_temporary(screen_accum);
          }
          screen_accum = nullptr;
@@ -5588,7 +7401,23 @@ index 0d0b654..667ce98 100644
      };
      auto covers_whole_screen = [&](const Rect& pr) {
          if (!dev) return true;
-@@ -1544,13 +1619,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1494,6 +1645,15 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+             dev->clear(true, zero, false, 0.0f, false, 0);
+         }
+     };
++    if (clear_for_menu && dev) {  // what the camera that clears would have done
++        int bw = 0, bh = 0;
++        dev->backbuffer_size(bw, bh);
++        bind_device_target(nullptr);
++        set_pixel_viewport({0, 0, float(bw), float(bh)});
++        const float black[4] = {0, 0, 0, 1};
++        dev->clear(true, black, true, 0.0f, true, 0);
++        touch_gl();
++    }
+     for (size_t ci = 0; ci < cams.size(); ci++) {
+         Camera* cam = cams[ci];
+         // Earlier cameras' callbacks (OnPreRender/OnPostRender/OnRenderImage) may have destroyed or disabled this camera.
+@@ -1544,13 +1704,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
              target = live_target(cam);
              scene = target;
@@ -5607,7 +7436,7 @@ index 0d0b654..667ce98 100644
              int scaled_w = cam_w, scaled_h = cam_h;
              if (scale_camera) compute_scaled_rt_size(cam_w, cam_h, rscale, 16, scaled_w, scaled_h);
              const bool use_scaled = scale_camera && (scaled_w < cam_w || scaled_h < cam_h);
-@@ -1560,11 +1638,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1560,11 +1723,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                      if (full_screen) {
                          release_temporary(screen_accum);
                          screen_accum = nullptr;
@@ -5631,7 +7460,7 @@ index 0d0b654..667ce98 100644
                      if (!clears_color && screen_accum && full_screen) {
                          src = screen_accum;
                          screen_accum = nullptr;
-@@ -1663,7 +1752,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1663,7 +1837,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
              // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
              // are screen-sized and use the camera's pixel rect directly.
@@ -5641,7 +7470,7 @@ index 0d0b654..667ce98 100644
              if (need_prepass) {
                  sc_setup.reset();
                  render_legacy_shadow(cam, items);
-@@ -1713,6 +1803,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1713,6 +1888,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              touch_gl();
              continue;
          }
@@ -5665,8 +7494,31 @@ index 0d0b654..667ce98 100644
          items.clear();  // the page copies its draws held go before the queue does
          end_of_camera(cam);
          if (hooks.render_object) {
+@@ -1859,6 +2051,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+         gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
+         render_overlay_canvases();
+     }
++    if (hidden && !skip_hidden && first_upload_count() == uploads_before && platform::now() - hidden_t0 < 0.1)
++        hidden_left = seen.loading_panel ? 7 : 29;
+     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
+     if (gfx::gpu_cost::enabled()) gfx::gpu_cost::set_label(nullptr);
+     if (dev && dev->gpu_profiling()) {
+diff --git a/runtime/render/renderer.h b/runtime/render/renderer.h
+index d1fab65..69b928d 100644
+--- a/runtime/render/renderer.h
++++ b/runtime/render/renderer.h
+@@ -39,6 +39,9 @@ struct CameraHooks {
+ // back the screen or draw into it before present_frame()). `cameras` are the enabled cameras on active
+ // GameObjects.
+ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where);
++// Frames so far whose scene was not drawn, hidden by a loading screen's panel; textures put on the device so far.
++uint64_t hidden_frames_skipped();
++uint64_t first_upload_count();
+ 
+ // Presents the back buffer to the display and finishes the renderer's frame (ring/geometry fences,
+ // temporary RT pool trim, deferred RenderTexture.Release() sweep, frame counter advance).
 diff --git a/runtime/render/scene_collect.cpp b/runtime/render/scene_collect.cpp
-index 11b601c..a80314e 100644
+index 11b601c..65824ef 100644
 --- a/runtime/render/scene_collect.cpp
 +++ b/runtime/render/scene_collect.cpp
 @@ -371,6 +371,12 @@ struct SceneCull {
@@ -5682,92 +7534,310 @@ index 11b601c..a80314e 100644
      if (ortho_z_fwd) return wp.z - cam_pos.z;
      const float dx = wp.x - cam_pos.x, dy = wp.y - cam_pos.y, dz = wp.z - cam_pos.z;
      if (cam->orthographic) return dx * fwd.x + dy * fwd.y + dz * fwd.z;
-@@ -599,6 +605,21 @@ void SceneCull::cull_sprites() {
+@@ -599,6 +605,62 @@ void SceneCull::cull_sprites() {
  
  CachedLayerList g_cache_skinned_meshes;
  
-+// The world boxes one camera's cull of the meshes found, for the frame's later cameras with the same culling mask (a
-+// scene drawn as background, middle and front): what lies outside their frustum is dropped from the box alone, without
-+// loading its renderer. Valid while nothing moved, no mesh changed and nothing was destroyed since.
++// The world boxes the culls of the meshes found, kept from camera to camera and from frame to frame. What a known box puts
++// outside the frustum is dropped from the box alone, without loading its renderer:
++// - for the frame's later cameras that see the layer (a scene drawn as background, middle and front), while nothing
++//   moved since;
++// - in later frames, for a mesh whose box held still for kSettled visits: it is visited again every mesh_revisit()
++//   frames, a different part of the list each frame, so one that starts to move, or gets another mesh, shows up that
++//   late at most.
++//   Far outside the frustum (kFar units), every kFarRevisit times that.
++// What is inside the frustum is always visited.
++// Boxes go by groups of kGroup: one whose boxes are all settled has a box around them, looked at first.
++// Each layer has its own, in ActiveRendererTable's order: a renderer that comes or goes (in a fight, most frames) moves
++// at most one other, in its own layer, and the rest keep their boxes.
 +struct MeshBoxes {
-+    struct Box {
-+        const Renderer* renderer;
++    static constexpr uint8_t kSettled = 8;
++    static constexpr size_t kGroup = 16;
++    static constexpr uint32_t kFarRevisit = 3;
++    static constexpr float kFar = 12.0f;
++    struct Group {
 +        Vector3 center, extents;
-+        bool known;  // false: visit the renderer
++        bool settled = false;  // all its boxes known and settled, center and extents around them
 +    };
-+    uint32_t mask = 0;
++    struct Box {
++        Vector3 center, extents;
++        uint64_t serial;  // ActiveRendererTable's
++        uint8_t still;    // visits in a row that found the box where it was, up to kSettled
++        bool known;       // false: visit the renderer
++
++        void note(const Vector3& c, const Vector3& e) {
++            const bool same = center.x == c.x && center.y == c.y && center.z == c.z && extents.x == e.x &&
++                              extents.y == e.y && extents.z == e.z;
++            still = same ? uint8_t(std::min<int>(still + 1, kSettled)) : uint8_t(0);
++            center = c;
++            extents = e;
++            known = true;
++        }
++    };
 +    int64_t frame = -1;
-+    uint64_t transforms = 0, ui_transforms = 0, meshes = 0, graveyard = 0;
++    uint64_t transforms = 0, ui_transforms = 0, meshes = 0, changes = 0;
 +    std::vector<Box> boxes;
++    std::vector<Group> groups;
 +};
++
++// RADICAL_MESH_REVISIT=n: how many frames a mesh outside the view that holds still may go unvisited (1: none).
++int mesh_revisit() {
++    static const int n = [] {
++#ifdef __vita__
++        int v = 4;
++#else
++        int v = 1;
++#endif
++        if (const char* e = std::getenv("RADICAL_MESH_REVISIT"); e && *e) v = std::clamp(std::atoi(e), 1, 16);
++        return v;
++    }();
++    return n;
++}
 +
  void SceneCull::cull_meshes() {
      auto visit_mesh_slow = [&](Component* comp) {
          auto* mr = static_cast<Renderer*>(comp);
-@@ -639,6 +660,38 @@ void SceneCull::cull_meshes() {
+@@ -638,7 +700,88 @@ void SceneCull::cull_meshes() {
+         return;
      }
  
-     g_active_meshes.collect_in_mask(mask, active_buf);
-+    static MeshBoxes kept[4];
-+    static size_t next_kept = 0;
-+    MeshBoxes* record = nullptr;
-+    if (use_shared) {
-+        MeshBoxes* same = nullptr;
-+        for (MeshBoxes& k : kept)
-+            if (k.mask == mask && k.frame == particle_bounds_stamp) same = &k;
-+        if (same && same->boxes.size() == active_buf.size() && same->transforms == transform_change_generation() &&
-+            same->ui_transforms == ui_transform_change_generation() && same->meshes == mesh_cull_epoch() &&
-+            same->graveyard == gy_epoch) {
-+            size_t w = 0;
-+            for (size_t i = 0; i < active_buf.size(); ++i) {
-+                const MeshBoxes::Box& b = same->boxes[i];
-+                if (b.known && b.renderer == active_buf[i] && !frustum.intersects_aabb(b.center, b.extents)) continue;
-+                active_buf[w++] = active_buf[i];
+-    g_active_meshes.collect_in_mask(mask, active_buf);
++    static MeshBoxes kept[32];
++    static std::vector<MeshBoxes::Box*> box_of;  // the box of each entry of active_buf left to visit
++    bool record = false;
++    if (!use_shared) {
++        g_active_meshes.collect_in_mask(mask, active_buf);
++    } else {
++        record = true;
++        static profile::Counter* const c_scan = profile::counter("render: cull meshes, boxes");
++        profile::Scope timed(c_scan);
++        const uint64_t tgen = transform_change_generation(), ui_tgen = ui_transform_change_generation();
++        const uint64_t mesh_epoch = mesh_cull_epoch();
++        const uint32_t every = uint32_t(mesh_revisit());
++        const uint32_t now = uint32_t(uint64_t(particle_bounds_stamp) % (every * MeshBoxes::kFarRevisit));
++        active_buf.clear();
++        box_of.clear();
++        g_active_meshes.each_layer_in_mask(mask, [&](int layer, Renderer* const* renderers, const uint64_t* serials,
++                                                     size_t n, uint64_t changes) {
++            MeshBoxes& of = kept[layer];
++            const bool meshes_moved = of.meshes != mesh_epoch;
++            const bool fresh = of.frame == particle_bounds_stamp && of.transforms == tgen && of.ui_transforms == ui_tgen;
++            of.frame = particle_bounds_stamp;
++            of.transforms = tgen;
++            of.ui_transforms = ui_tgen;
++            of.meshes = mesh_epoch;
++            if (of.changes != changes || of.boxes.size() != n) {
++                of.changes = changes;
++                of.boxes.resize(n, MeshBoxes::Box{{}, {}, 0, 0, false});
++                of.groups.assign((n + MeshBoxes::kGroup - 1) / MeshBoxes::kGroup, MeshBoxes::Group{});
++                for (size_t i = 0; i < n; ++i) {
++                    MeshBoxes::Box& b = of.boxes[i];
++                    if (b.serial == serials[i]) continue;
++                    b.serial = serials[i];
++                    b.still = 0;
++                    b.known = false;
++                }
 +            }
-+            active_buf.resize(w);
-+        } else {
-+            record = same ? same : &kept[next_kept++ % 4];
-+            record->mask = mask;
-+            record->frame = -1;  // until this pass is over
-+            record->transforms = transform_change_generation();
-+            record->ui_transforms = ui_transform_change_generation();
-+            record->meshes = mesh_cull_epoch();
-+            record->graveyard = gy_epoch;
-+            record->boxes.resize(active_buf.size());
-+            for (size_t i = 0; i < active_buf.size(); ++i) {
-+                record->boxes[i].renderer = active_buf[i];
-+                record->boxes[i].known = false;
++            for (size_t g = 0; g < of.groups.size(); ++g) {
++                MeshBoxes::Group& group = of.groups[g];
++                // The group's turns, one group after another: each `every` frames near the frustum, and one of
++                // kFarRevisit of those far from it.
++                const bool turn = uint32_t(g) % every == now % every;
++                const bool far_turn = uint32_t(g) % (every * MeshBoxes::kFarRevisit) == now;
++                const auto rests = [&](const Vector3& c, const Vector3& e) {
++                    if (!turn || fresh) return !frustum.intersects_aabb(c, e);
++                    return !far_turn && !frustum.intersects_aabb(
++                                            c, Vector3{e.x + MeshBoxes::kFar, e.y + MeshBoxes::kFar, e.z + MeshBoxes::kFar});
++                };
++                if (every > 1 && group.settled && rests(group.center, group.extents)) continue;
++                const size_t first = g * MeshBoxes::kGroup, last = std::min(n, first + MeshBoxes::kGroup);
++                bool all = every > 1;
++                Vector3 lo, hi;
++                for (size_t i = first; i < last; ++i) {
++                    MeshBoxes::Box& b = of.boxes[i];
++                    const bool settled = every > 1 && b.still >= MeshBoxes::kSettled;
++                    if (meshes_moved && !settled) b.known = false;
++                    if (b.known && (settled ? rests(b.center, b.extents)
++                                            : fresh && !frustum.intersects_aabb(b.center, b.extents))) {
++                        all = all && settled;
++                        const Vector3 l{b.center.x - b.extents.x, b.center.y - b.extents.y, b.center.z - b.extents.z};
++                        const Vector3 h{b.center.x + b.extents.x, b.center.y + b.extents.y, b.center.z + b.extents.z};
++                        if (i == first) {
++                            lo = l;
++                            hi = h;
++                        } else {
++                            lo = Vector3{std::min(lo.x, l.x), std::min(lo.y, l.y), std::min(lo.z, l.z)};
++                            hi = Vector3{std::max(hi.x, h.x), std::max(hi.y, h.y), std::max(hi.z, h.z)};
++                        }
++                        continue;
++                    }
++                    all = false;
++                    b.known = false;  // until its visit notes it
++                    box_of.push_back(&b);
++                    active_buf.push_back(renderers[i]);
++                }
++                group.settled = all;
++                if (all) {
++                    group.center = Vector3{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
++                    group.extents = Vector3{(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
++                }
 +            }
-+        }
++        });
 +    }
      const size_t n_mr = active_buf.size();
      Renderer* const* mr_data = active_buf.data();
      const bool deferred_persp = cam->rendering_path == Camera::DeferredLighting && !cam->orthographic;
-@@ -727,6 +780,7 @@ void SceneCull::cull_meshes() {
+@@ -727,6 +870,7 @@ void SceneCull::cull_meshes() {
          const bool mesh_epoch_ok = mesh_topo_ok && !cc.mesh_is_dynamic;
          if (mesh_epoch_ok && bcount != 0 && broot == 0 && cc.tf_is_null) {
              if (!cc.has_bounds) continue;
-+            if (record && cc.has_extents) record->boxes[mi] = {rigid, cc.wc, cc.we, true};
++            if (record && cc.has_extents) box_of[mi]->note(cc.wc, cc.we);
              if (cc.has_extents && !frustum.intersects_aabb(cc.wc, cc.we)) continue;
              Material* mat = rigid->active_material_0();
              const int q = mat ? mat->queue() : 2000;
-@@ -875,6 +929,8 @@ void SceneCull::cull_meshes() {
+@@ -875,6 +1019,8 @@ void SceneCull::cull_meshes() {
              cc.cached_first_submesh = rigid->first_submesh;
              cc.cached_batch_count = bcount;
          }
 +        if (record && has_extents && !rigid->has_custom_bounds && !cc.mesh_is_dynamic)
-+            record->boxes[mi] = {rigid, wc, we, true};
++            box_of[mi]->note(wc, we);
          if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
          Material* mat = rigid->active_material_0();
          const int q = mat ? mat->queue() : 2000;
-@@ -890,6 +946,7 @@ void SceneCull::cull_meshes() {
-         push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q,
-                       distance_of(wc, q > 2500), rigid->creation);
-     }
-+    if (record) record->frame = particle_bounds_stamp;
- }
+@@ -1378,16 +1524,33 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
+                    tcache,
+                    active_buf};
  
- void SceneCull::cull_shapes() {
++    // Times one kind apart, when profiling.
++#define CULL_SCOPE(name)                                             \
++    static profile::Counter* const c_part = profile::counter(name);  \
++    std::optional<profile::Scope> sc_part;                           \
++    if (profile::enabled()) sc_part.emplace(c_part)
+     const uint64_t cull_tgen = transform_change_generation();
+     const uint64_t cull_ui_tgen = ui_transform_change_generation();
+-    if (have_sprites) cull.cull_sprites();
+-    if (have_meshes) cull.cull_meshes();
++    if (have_sprites) {
++        CULL_SCOPE("render: cull sprites");
++        cull.cull_sprites();
++    }
++    if (have_meshes) {
++        CULL_SCOPE("render: cull meshes");
++        cull.cull_meshes();
++    }
+     if (have_shapes) cull.cull_shapes();
+     if (have_lines) cull.cull_lines();
+     if (have_trails) cull.cull_trails();
+     if (have_particles) cull.cull_particles(nonempty_particles);
+-    if (have_canvases) cull.cull_canvases();
+-    if (have_tilemaps) cull.cull_tilemaps();
++    if (have_canvases) {
++        CULL_SCOPE("render: cull canvases");
++        cull.cull_canvases();
++    }
++    if (have_tilemaps) {
++        CULL_SCOPE("render: cull tilemaps");
++        cull.cull_tilemaps();
++    }
+ 
+     if (raw_items.empty()) return;
+ 
+@@ -1396,7 +1559,10 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
+         if (shared_cam_perms.size() > 64) shared_cam_perms.clear();
+         perm_ptr = &shared_cam_perms[cam->instance_id];
+     }
+-    cull.sort_into(*perm_ptr, list);
++    {
++        CULL_SCOPE("render: cull sort");
++        cull.sort_into(*perm_ptr, list);
++    }
+     sc_cull.reset();
+ 
+     // OnBecameVisible and OnWillRenderObject precede OnPreRender and material binding. Any of them
+diff --git a/runtime/render/scene_internal.h b/runtime/render/scene_internal.h
+index ccec5c1..85d9e3f 100644
+--- a/runtime/render/scene_internal.h
++++ b/runtime/render/scene_internal.h
+@@ -98,6 +98,11 @@ struct CachedLayerList {
+ struct ActiveRendererTable {
+     platform::Mutex mutex;
+     std::vector<Renderer*> by_layer[32];
++    // Parallel to by_layer: a number each entry gets when it joins, never used again. The same serial in the same place
++    // later is the same renderer, not another one at its address.
++    std::vector<uint64_t> serials[32];
++    uint64_t next_serial = 1;
++    uint64_t changes[32] = {};  // moves whenever the layer's entries do
+     std::atomic<uint32_t> non_empty_mask{0};
+     std::atomic<uint64_t> synced_layer_gen{0};
+ 
+@@ -110,6 +115,9 @@ struct ActiveRendererTable {
+         bucket[idx] = last;
+         last->active_slot = int32_t(idx);
+         bucket.pop_back();
++        ++changes[layer];
++        serials[layer][idx] = serials[layer].back();
++        serials[layer].pop_back();
+         if (bucket.empty()) non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) & ~(1u << layer), std::memory_order_release);
+         r->active_slot = -1;
+         r->active_layer = -1;
+@@ -133,6 +141,8 @@ struct ActiveRendererTable {
+         r->active_slot = int32_t(bucket.size());
+         r->active_layer = int8_t(layer);
+         bucket.push_back(r);
++        serials[layer].push_back(next_serial++);
++        ++changes[layer];
+         non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << layer), std::memory_order_release);
+     }
+ 
+@@ -159,6 +169,8 @@ struct ActiveRendererTable {
+                     r->active_slot = int32_t(dst.size());
+                     r->active_layer = int8_t(target);
+                     dst.push_back(r);
++                    serials[target].push_back(next_serial++);
++                    ++changes[target];
+                     non_empty_mask.store(non_empty_mask.load(std::memory_order_relaxed) | (1u << target),
+                                          std::memory_order_release);
+                     continue;
+@@ -177,17 +189,34 @@ struct ActiveRendererTable {
+         return synced_layer_gen.load(std::memory_order_acquire) == layer_generation() && (m & mask) == 0;
+     }
+ 
+-    void collect_in_mask(uint32_t mask, std::vector<Renderer*>& out) {
++    // Returns the layers of `mask` that have entries: two masks with the same ones collect the same list. With
++    // `out_serials`, the entries' serials too.
++    uint32_t collect_in_mask(uint32_t mask, std::vector<Renderer*>& out, std::vector<uint64_t>* out_serials = nullptr) {
+         out.clear();
+-        if (empty_in_mask(mask)) return;
++        if (out_serials) out_serials->clear();
++        if (empty_in_mask(mask)) return 0;
+         std::lock_guard<platform::Mutex> lock(mutex);
+         sync_layers_locked();
+-        uint32_t m = mask & non_empty_mask.load(std::memory_order_relaxed);
+-        while (m) {
++        const uint32_t layers = mask & non_empty_mask.load(std::memory_order_relaxed);
++        for (uint32_t m = layers; m; m &= m - 1) {
+             const int layer = __builtin_ctz(m);
+-            m &= m - 1;
+             const auto& bucket = by_layer[layer];
+             out.insert(out.end(), bucket.begin(), bucket.end());
++            if (out_serials) out_serials->insert(out_serials->end(), serials[layer].begin(), serials[layer].end());
++        }
++        return layers;
++    }
++
++    // fn(layer, renderers, serials, count, changes) for each layer of `mask` with entries, in collect_in_mask's order,
++    // under the table's lock: fn only reads, and leaves the table alone.
++    template <class Fn>
++    void each_layer_in_mask(uint32_t mask, Fn&& fn) {
++        if (empty_in_mask(mask)) return;
++        std::lock_guard<platform::Mutex> lock(mutex);
++        sync_layers_locked();
++        for (uint32_t m = mask & non_empty_mask.load(std::memory_order_relaxed); m; m &= m - 1) {
++            const int layer = __builtin_ctz(m);
++            fn(layer, by_layer[layer].data(), serials[layer].data(), by_layer[layer].size(), changes[layer]);
+         }
+     }
+ };
 diff --git a/runtime/render/shader.cpp b/runtime/render/shader.cpp
 index b5c757d..d9361e4 100644
 --- a/runtime/render/shader.cpp
@@ -6057,6 +8127,29 @@ index 3ca3ed8..4e6eb4d 100644
                      } else if (has_uv_transform) {
                          float ux = px, uy = py;
                          if (pack_rot == 1) ux = -px;
+diff --git a/runtime/render/texture.cpp b/runtime/render/texture.cpp
+index 802e095..34d3d68 100644
+--- a/runtime/render/texture.cpp
++++ b/runtime/render/texture.cpp
+@@ -782,7 +782,8 @@ namespace {
+ // whichever frame first draws it: timed on its own, and named in the log when it is slow, so a hitch says which
+ // texture it was.
+ struct FirstUploadTimer {
+-    FirstUploadTimer(const Texture2D& tex, bool prewarm) : t(tex), optional(prewarm) {}
++    FirstUploadTimer(const Texture2D& tex, bool prewarm) : t(tex), optional(prewarm) { started++; }
++    static inline uint64_t started = 0;
+     const Texture2D& t;
+     const bool optional;
+     const double t0 = platform::now();
+@@ -800,6 +801,8 @@ struct FirstUploadTimer {
+ };
+ }  // namespace
+ 
++uint64_t first_upload_count() { return FirstUploadTimer::started; }
++
+ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool allow_staged_retry) {
+     const bool optional_prewarm = fast_memory_only || no_reclaim;
+     std::optional<FirstUploadTimer> first_upload;
 diff --git a/runtime/render/texture_subst_manifest.cpp b/runtime/render/texture_subst_manifest.cpp
 index 0e442ef..768ef2a 100644
 --- a/runtime/render/texture_subst_manifest.cpp
@@ -6076,7 +8169,7 @@ index 0e442ef..768ef2a 100644
          size_t end = s.find('/', start);
          if (end == std::string::npos) end = s.size();
 diff --git a/runtime/render/ui.cpp b/runtime/render/ui.cpp
-index f965cb7..d53801c 100644
+index f965cb7..8cb30d3 100644
 --- a/runtime/render/ui.cpp
 +++ b/runtime/render/ui.cpp
 @@ -1,6 +1,7 @@
@@ -6087,10 +8180,51 @@ index f965cb7..d53801c 100644
  #include <algorithm>
  #include <atomic>
  #include <cmath>
-@@ -3111,6 +3112,25 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
+@@ -3103,6 +3104,39 @@ void flush_canvas_batch(CanvasBatch& batch, const Matrix4& canvas_to_world, Canv
+     batch.clear_data();
+ }
+ 
++// UI elements by what their texture is to the player: RADICAL_LOADING_ICON=<texture name>, the picture of the game's own
++// loading animation; RADICAL_UI_OPAQUE=<part of a texture's name>:<u0>,<v0>,<u1>,<v1>, a part of an atlas with no
++// transparent pixel, which hides everything under it when it covers the screen (a loading screen's black panel). An
++// Image without a sprite (the white texture, all opaque) does too.
++// draw_canvas_renderer notes the elements that draw such a texture; watched_ui() says each frame what they show.
++struct UiWatch {
++    std::string icon, opaque;
++    float uv[4] = {0, 0, 0, 0};
++    std::vector<int32_t> icons, panels;  // instance ids of CanvasRenderers seen with those textures
++    bool on = false;
++
++    UiWatch() {
++        if (const char* e = std::getenv("RADICAL_LOADING_ICON"); e && *e) icon = e;
++        if (const char* e = std::getenv("RADICAL_UI_OPAQUE"); e && *e) {
++            const char* at = std::strrchr(e, ':');
++            if (at && at > e && std::sscanf(at + 1, "%f,%f,%f,%f", &uv[0], &uv[1], &uv[2], &uv[3]) == 4) opaque.assign(e, at);
++            else RWARN("render", "RADICAL_UI_OPAQUE=%s: not <texture>:<u0>,<v0>,<u1>,<v1>", e);
++        }
++        on = !icon.empty() || !opaque.empty();
++    }
++    bool is_icon(const Texture* t) const { return !icon.empty() && t->effective_name() == icon; }
++    static bool is_white(const Texture* t) { return t->effective_name() == "UnityWhite"; }
++    bool is_panel(const Texture* t) const { return is_white(t) || (!opaque.empty() && t->effective_name().find(opaque) != std::string::npos); }
++    void note(const CanvasRenderer* cr, const Texture* t) {
++        for (auto* list : {is_icon(t) ? &icons : nullptr, is_panel(t) ? &panels : nullptr})
++            if (list && std::find(list->begin(), list->end(), cr->instance_id) == list->end()) list->push_back(cr->instance_id);
++    }
++};
++UiWatch& ui_watch() {
++    static UiWatch w;
++    return w;
++}
++
+ // Returns true if at least one submesh reached the device. A UI.Mask's pop pass (stencil decrement) must run only
+ // when its push pass drew, or the stencil reference of every later masked draw is off by one.
+ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Matrix4& canvas_to_world,
+@@ -3111,6 +3145,26 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
      if (!cr || cr->is_destroyed() || cr->cull) return false;
      const CanvasRenderer::Data* d = cr->data();
      if (!d || d->mesh_data.empty()) return false;
++    if (UiWatch& w = ui_watch(); w.on && !pop_pass && d->texture && !d->texture->is_destroyed()) w.note(cr, d->texture);
 +    // RADICAL_UI_LOG=1: each UI element a canvas drew, once, by its path. RADICAL_UI_OFF=<text>[,...]: the elements whose
 +    // path contains one of these are not drawn (which one covers the screen?).
 +    static const bool ui_log = std::getenv("RADICAL_UI_LOG") != nullptr;
@@ -6113,6 +8247,278 @@ index f965cb7..d53801c 100644
      const auto& mats = pop_pass ? d->pop_materials : d->materials;
      if (mats.empty()) return false;
  
+@@ -3127,6 +3181,16 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
+         }
+     }
+ 
++    // Without cullTransparentMesh Unity draws an element at alpha 0 too: a loading screen's fade panel shades the whole
++    // screen every frame and changes nothing. With UI/Default and no stencil write it needs no draw.
++    if (!pop_pass && !cr->cull_transparent_mesh && eff_a <= 0.0f && !cr->has_pop_instruction &&
++        can_cull_zero_vertex_alpha(mats)) {
++        if (cache) {
++            for (Material* m : mats) record_watched_material(*cache, m, false, true);
++        }
++        return false;
++    }
++
+     const CanvasMesh::Channel* pos_ch = valid_canvas_position_channel(d->mesh_data);
+     if (!pos_ch) return false;
+     const int32_t vc = d->mesh_data.vertex_count;
+@@ -4957,9 +5021,156 @@ std::vector<Canvas*> sorted_overlay_canvases() {
+     return overlays;
+ }
+ 
++namespace {
++
++// The live element of `id` that an overlay canvas shows at full alpha, and that canvas; null if it isn't shown.
++const CanvasRenderer* shown_on_overlay(int32_t id, const std::vector<Canvas*>& overlays, Canvas*& canvas) {
++    auto* cr = fast_object_cast<CanvasRenderer>(find_object(id));
++    if (!cr || cr->is_destroyed() || cr->cull || !cr->game_object || !cr->game_object->active_in_hierarchy()) return nullptr;
++    const CanvasRenderer::Data* d = cr->data();
++    if (!d || d->mesh_data.empty() || !d->texture || d->texture->is_destroyed()) return nullptr;
++    canvas = nullptr;
++    for (Transform* t = cr->game_object->transform(); t && !t->is_destroyed() && !canvas; t = t->parent) {
++        if (!t->game_object) return nullptr;
++        for (Component* c : t->game_object->components) {
++            if (!c || c->is_destroyed() || c->class_id != ClassID::Canvas) continue;
++            auto* found = static_cast<Canvas*>(c);
++            // A nested canvas without a sorting of its own draws as part of its parent.
++            if (std::find(overlays.begin(), overlays.end(), found) != overlays.end()) canvas = found;
++        }
++    }
++    return canvas ? cr : nullptr;
++}
++
++// True when `cr` hides the whole screen: opaque pixels only (RADICAL_UI_OPAQUE's part of its texture), alpha 1, no clip.
++// `to_canvas` (may be null): from the world to the space `screen` is in.
++bool hides_screen(const CanvasRenderer* cr, const Rect& screen, const Matrix4* to_canvas = nullptr) {
++    const UiWatch& w = ui_watch();
++    const CanvasRenderer::Data* d = cr->data();
++    if (!w.is_panel(d->texture) || cr->has_rect_clipping || cr->has_pop_instruction || cr->color.a < 1.0f ||
++        cr->inherited_alpha() < 1.0f || !can_cull_zero_vertex_alpha(d->materials))
++        return false;
++    // Under a Mask it shows only where the mask does.
++    static const int32_t st_comp = property_id("_StencilComp");
++    for (const Material* m : d->materials)
++        if (const PropValue* pv = m->props.find(st_comp); pv && pv->as_float() != 8.0f && pv->as_float() != 0.0f) return false;
++    const bool white = UiWatch::is_white(d->texture);
++    const CanvasMesh::Channel* pos = valid_canvas_position_channel(d->mesh_data);
++    const CanvasMesh::Channel* col = d->mesh_data.find_channel(3);
++    const CanvasMesh::Channel* uv = d->mesh_data.find_channel(4);
++    const int32_t n = d->mesh_data.vertex_count;
++    // RADICAL_UI_LOG=1: the part of the texture a panel shows, to write RADICAL_UI_OPAQUE from.
++    static const bool ui_log = std::getenv("RADICAL_UI_LOG") != nullptr;
++    if (ui_log && uv && uv->dim >= 2 && uv->format == gfx::AttribFormat::Float32) {
++        std::string now = d->texture->effective_name() + ", " + std::to_string(n) + " vertices, uv";
++        for (int32_t i = 0; i < std::min(n, 4); i++) {
++            float t[2];
++            std::memcpy(t, &uv->data[size_t(i) * uv->dim * 4], sizeof t);
++            now += " (" + std::to_string(t[0]) + ", " + std::to_string(t[1]) + ")";
++        }
++        static std::string last;
++        if (now != last) RLOG("ui", "panel: frame %d, %s", frame_number(), now.c_str());
++        last = std::move(now);
++    }
++    // One quad: a sliced or tiled panel's pieces would have to be added up.
++    if (!pos || !uv || n != 4 || uv->format != gfx::AttribFormat::Float32 || uv->dim < 2 ||
++        uv->data.size() < size_t(n) * uv->dim * 4)
++        return false;
++    if (col) {
++        const bool bytes = col->format == gfx::AttribFormat::UNorm8, floats = col->format == gfx::AttribFormat::Float32;
++        if (col->dim != 4 || (!bytes && !floats) || col->data.size() < size_t(n) * (bytes ? 4 : 16)) return false;
++        for (int32_t i = 0; i < n; i++) {
++            float a = 0;
++            if (floats) std::memcpy(&a, &col->data[size_t(i) * 16 + 12], 4);
++            if (bytes ? col->data[size_t(i) * 4 + 3] != 255 : a < 1.0f) return false;
++        }
++    }
++    Matrix4 to_world = transform_local_to_world(cr->game_object->transform());
++    if (to_canvas) to_world = *to_canvas * to_world;
++    float lo_x = 1e30f, lo_y = 1e30f, hi_x = -1e30f, hi_y = -1e30f;
++    float u[4], v[4], x[4], y[4];
++    for (int32_t i = 0; i < 4; i++) {
++        float p[3] = {0, 0, 0}, t[2];
++        std::memcpy(p, &pos->data[size_t(i) * pos->dim * 4], size_t(std::min<int>(3, pos->dim)) * 4);
++        std::memcpy(t, &uv->data[size_t(i) * uv->dim * 4], sizeof t);
++        const Vector3 at = to_world.point({p[0], p[1], p[2]});
++        u[i] = t[0], v[i] = t[1], x[i] = at.x, y[i] = at.y;
++        lo_x = std::min(lo_x, at.x), hi_x = std::max(hi_x, at.x), lo_y = std::min(lo_y, at.y), hi_y = std::max(hi_y, at.y);
++        constexpr float e = 1e-4f;
++        if (white) continue;
++        if (u[i] < w.uv[0] - e || u[i] > w.uv[2] + e || v[i] < w.uv[1] - e || v[i] > w.uv[3] + e) return false;
++    }
++    // Its corners are its bounds' (an upright rectangle), and they hold the screen.
++    for (int32_t i = 0; i < 4; i++)
++        if ((std::fabs(x[i] - lo_x) > 0.5f && std::fabs(x[i] - hi_x) > 0.5f) ||
++            (std::fabs(y[i] - lo_y) > 0.5f && std::fabs(y[i] - hi_y) > 0.5f))
++            return false;
++    const float e = to_canvas ? 0.5f : 0.0f;  // canvas units; through the matrices the edges are not exact
++    return lo_x <= screen.x + e && lo_y <= screen.y + e && hi_x >= screen.x + screen.width - e &&
++           hi_y >= screen.y + screen.height - e;
++}
++
++int32_t g_first_overlay_id = 0;  // the canvas whose panel hides the ones before it this frame; 0: all draw
++
++}  // namespace
++
++WatchedUi watched_ui() {
++    WatchedUi out;
++    UiWatch& w = ui_watch();
++    g_first_overlay_id = 0;
++    gfx::Device* dev = device();
++    if (!w.on || !dev || (w.icons.empty() && w.panels.empty())) return out;
++    static std::vector<Canvas*> overlays;
++    fill_sorted_overlay_canvases(overlays);
++    int bw = 0, bh = 0;
++    dev->backbuffer_size(bw, bh);
++    const auto gone = [](int32_t id) {
++        const Object* o = find_object(id);
++        return !o || o->is_destroyed();
++    };
++    for (auto* list : {&w.icons, &w.panels}) list->erase(std::remove_if(list->begin(), list->end(), gone), list->end());
++    Canvas* canvas = nullptr;
++    for (const int32_t id : w.icons)
++        if (const CanvasRenderer* cr = shown_on_overlay(id, overlays, canvas); cr && w.is_icon(cr->data()->texture))
++            out.loading_icon = out.loading_icon || cr->color.a * cr->inherited_alpha() > 0.0f;
++    for (const int32_t id : w.panels)
++        if (const CanvasRenderer* cr = shown_on_overlay(id, overlays, canvas);
++            cr && !(out.loading_panel && UiWatch::is_white(cr->data()->texture)) &&
++            hides_screen(cr, {0, 0, float(bw), float(bh)})) {
++            out.panel_canvas = canvas->instance_id;
++            out.loading_panel = !UiWatch::is_white(cr->data()->texture);
++        }
++    if (out.panel_canvas || w.panels.empty()) return out;
++    // The canvases of cameras: the canvas's rect is the camera's screen.
++    static std::vector<Canvas*> on_cameras;
++    on_cameras.clear();
++    for (Canvas* c : *cached_active_canvases())
++        if (live_active_canvas(c) && c == c->root_canvas() && c->render_mode == 1 && c->live_world_camera()) on_cameras.push_back(c);
++    if (on_cameras.empty()) return out;
++    for (const int32_t id : w.panels) {
++        const CanvasRenderer* cr = shown_on_overlay(id, on_cameras, canvas);
++        if (!cr || !canvas->game_object) continue;
++        Transform* t = canvas->game_object->transform();
++        if (!t || t->class_id != ClassID::RectTransform) continue;
++        const Matrix4 to_canvas = transform_world_to_local(t);
++        if (hides_screen(cr, static_cast<const RectTransform*>(t)->rect(), &to_canvas)) {
++            out.panel_camera = canvas->live_world_camera()->instance_id;
++            break;
++        }
++    }
++    return out;
++}
++
++void skip_overlays_below(int32_t canvas_id) { g_first_overlay_id = canvas_id; }
++
+ void render_overlay_canvases() {
+     static std::vector<Canvas*> overlays;
+     fill_sorted_overlay_canvases(overlays);
++    if (g_first_overlay_id != 0) {
++        const auto first = std::find_if(overlays.begin(), overlays.end(),
++                                        [](const Canvas* c) { return c->instance_id == g_first_overlay_id; });
++        if (first != overlays.end()) overlays.erase(overlays.begin(), first);
++    }
+     if (overlays.empty()) return;
+ 
+     gfx::Device* dev = device();
+diff --git a/runtime/render/ui.h b/runtime/render/ui.h
+index a0ce04f..a1eeb8e 100644
+--- a/runtime/render/ui.h
++++ b/runtime/render/ui.h
+@@ -278,6 +278,18 @@ void reset_canvas_enable_order(Canvas* c);
+ std::vector<Canvas*> sorted_overlay_canvases();
+ // Renders all active ScreenSpaceOverlay canvases onto the back buffer after cameras finish.
+ void render_overlay_canvases();
++// What this frame's overlay canvases show of RADICAL_LOADING_ICON's and RADICAL_UI_OPAQUE's elements (ui.cpp): the
++// game's loading animation, and the canvas (its instance id, 0: none) whose opaque panel hides all that draws before it.
++// And the camera (its instance id, 0: none) whose canvas has such a panel: a full-screen menu on a plain black.
++struct WatchedUi {
++    bool loading_icon = false;
++    int32_t panel_canvas = 0;
++    bool loading_panel = false;  // that panel is RADICAL_UI_OPAQUE's, not a menu's plain one
++    int32_t panel_camera = 0;
++};
++WatchedUi watched_ui();
++// The next render_overlay_canvases() starts at this canvas; until the next watched_ui().
++void skip_overlays_below(int32_t canvas_id);
+ 
+ // RectTransformUtility.RectangleContainsScreenPoint: whether the screen point's ray (the camera's,
+ // or from (x, y, -100) along +z without one) meets the rect where it is drawn. The ray goes into
+diff --git a/runtime/render/visibility.cpp b/runtime/render/visibility.cpp
+index f548d1b..82f763b 100644
+--- a/runtime/render/visibility.cpp
++++ b/runtime/render/visibility.cpp
+@@ -25,6 +25,7 @@ uint32_t g_last_rendered = 0;
+ // A camera rendered in this frame; one has ever rendered.
+ bool g_rendered = false;
+ bool g_ever_rendered = false;
++bool g_hold = false;  // visibility_hold_frame() in this frame
+ // Stamps were turned on after frames had been drawn without them: isVisible answers enabled && activeInHierarchy
+ // until a frame from this one on has been drawn with them.
+ uint32_t g_stamps_valid_from = 0;
+@@ -171,8 +172,12 @@ bool visibility_after_cull() {
+     return ran;
+ }
+ 
++void visibility_hold_frame() { g_hold = true; }
++
+ void visibility_frame_start() {
+-    if (g_rendered) {
++    if (g_hold) {
++        g_hold = g_rendered = false;  // drawn since the last whole frame counts as visible
++    } else if (g_rendered) {
+         g_last_rendered = g_visibility.frame;
+         g_rendered = false;
+         if (g_visibility.track) {
+diff --git a/runtime/render/visibility.h b/runtime/render/visibility.h
+index aa1549d..ae22c2a 100644
+--- a/runtime/render/visibility.h
++++ b/runtime/render/visibility.h
+@@ -63,6 +63,9 @@ bool visibility_after_cull();
+ // The player's side: the start of a frame, before its scripts (renderers no camera drew last frame turn invisible).
+ void visibility_frame_start();
+ 
++// This frame leaves out what a menu hides (render_frame_cameras): the scene's renderers stay as visible as they were.
++void visibility_hold_frame();
++
+ // A renderer is disabled, its GameObject deactivated or it is being destroyed: invisible at once.
+ void visibility_renderer_off(Renderer* r);
+ void visibility_game_object_off(GameObject* go);
+diff --git a/runtime/scripting/gc.cpp b/runtime/scripting/gc.cpp
+index 89180c0..2f9359d 100644
+--- a/runtime/scripting/gc.cpp
++++ b/runtime/scripting/gc.cpp
+@@ -98,9 +98,30 @@ void init() {
+ 
+ }  // namespace
+ 
++// RADICAL_BURST_GC_MIB=<n>: collect at the end of a frame that left n MiB more in use (a save, a level's start), so the
++// next such frame uses that room again and the collector's heap, which never shrinks, doesn't grow for each of them.
++void collect_after_burst() {
++    static const int64_t burst = [] {
++        const char* e = std::getenv("RADICAL_BURST_GC_MIB");
++        return e ? int64_t(std::atol(e)) << 20 : int64_t(0);
++    }();
++    if (burst <= 0 || !il2cpp::il2cpp_gc_collect || !il2cpp::il2cpp_gc_get_used_size) return;
++    static int64_t last = 0;
++    const int64_t used = il2cpp::il2cpp_gc_get_used_size(), before = last;
++    last = used;
++    if (before == 0 || used < before + burst) return;
++    const double t0 = platform::now();
++    il2cpp::il2cpp_gc_collect(2);
++    last = il2cpp::il2cpp_gc_get_used_size();
++    RLOG("gc", "after a frame that took %.1f MiB: %.1f to %.1f MiB used of %.1f, in %.0f ms",
++         double(used - before) / 1048576.0, double(used) / 1048576.0, double(last) / 1048576.0,
++         double(il2cpp::il2cpp_gc_get_heap_size()) / 1048576.0, (platform::now() - t0) * 1000);
++}
++
+ void frame_slice(double frame_work_seconds, int fixed_steps) {
+     if (!g_inited) init();
+     g_frame_counter++;
++    collect_after_burst();
+     if (!g_incremental) return;
+     // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE / RADICAL_GC_SLICE_MS overrides it, so
+     // runtime changes to GarbageCollector.incrementalTimeSliceNanoseconds take effect.
 diff --git a/runtime/scripting/il2cpp_api.h b/runtime/scripting/il2cpp_api.h
 index c65519c..9d0ef8a 100644
 --- a/runtime/scripting/il2cpp_api.h
@@ -6332,18 +8738,22 @@ index 3ce8e49..2e8758a 100644
  
  void BlockCache::boost_shared_for_frame(size_t min_blocks) {
 diff --git a/runtime/serialize/bundle.cpp b/runtime/serialize/bundle.cpp
-index e8b95c9..ba89805 100644
+index e8b95c9..1615556 100644
 --- a/runtime/serialize/bundle.cpp
 +++ b/runtime/serialize/bundle.cpp
-@@ -1,9 +1,115 @@
+@@ -1,9 +1,263 @@
  #include "serialize/bundle.h"
  
 +#include <cstdlib>
  #include <cstring>
++#include <deque>
 +#include <list>
++#include <map>
 +#include <mutex>
 +#include <new>
++#include <utility>
 +
++#include "core/lent_cdram.h"
 +#include "core/log.h"
 +#include "core/platform.h"
  
@@ -6354,6 +8764,7 @@ index e8b95c9..ba89805 100644
 +struct Bundle::Inflated {
 +    uint8_t* p = nullptr;
 +    size_t size = 0;
++    bool video = false;  // in the console's video memory: slow to read back while inflating
 +    explicit Inflated(size_t n);
 +    ~Inflated();
 +    Inflated(const Inflated&) = delete;
@@ -6365,7 +8776,27 @@ index e8b95c9..ba89805 100644
 +    struct Slab {
 +        uint8_t* mem;
 +        uint32_t used;
++        bool video;
 +    };
++    // Under slabs_mutex.
++    static uint8_t* take_video() {
++        const SpareMemory& m = spare();
++        // Main memory that is left goes to what can't live elsewhere.
++        const int64_t free_heap = m.take_slab ? platform::c_heap_free_bytes() : -1;
++        if (free_heap < 0 || size_t(free_heap) >= kVideoSlabsUnder) return nullptr;
++        auto* mem = static_cast<uint8_t*>(m.take_slab(kSlot * kSlots));
++        if (mem) lent_cdram::bytes.fetch_add(kSlot * kSlots, std::memory_order_acq_rel);
++        return mem;
++    }
++    uint8_t* find(size_t n);
++
++public:
++    static SpareMemory& spare() {
++        static SpareMemory m{};
++        return m;
++    }
++
++private:
 +    static platform::Mutex& slabs_mutex() {
 +        static platform::Mutex& m = *new platform::Mutex;
 +        return m;
@@ -6376,7 +8807,7 @@ index e8b95c9..ba89805 100644
 +    }
 +};
 +
-+Bundle::Inflated::Inflated(size_t n) : size(n) {
++uint8_t* Bundle::Inflated::find(size_t n) {
 +    if (n <= kSlot) {
 +        std::lock_guard<platform::Mutex> lk(slabs_mutex());
 +        for (Slab& s : slabs()) {
@@ -6384,17 +8815,27 @@ index e8b95c9..ba89805 100644
 +            unsigned i = 0;
 +            while (s.used >> i & 1) i++;
 +            s.used |= 1u << i;
-+            p = s.mem + i * kSlot;
-+            return;
++            video = s.video;
++            return s.mem + i * kSlot;
 +        }
-+        if (auto* mem = static_cast<uint8_t*>(std::malloc(kSlot * kSlots))) {
-+            slabs().push_back({mem, 1});
-+            p = mem;
-+            return;
++        uint8_t* mem = take_video();
++        video = mem != nullptr;
++        if (!mem) mem = static_cast<uint8_t*>(std::malloc(kSlot * kSlots));
++        if (mem) {
++            slabs().push_back({mem, 1, video});
++            return mem;
 +        }
 +    }
-+    p = static_cast<uint8_t*>(std::malloc(n ? n : 1));
-+    if (!p) throw std::bad_alloc();
++    return static_cast<uint8_t*>(std::malloc(n ? n : 1));
++}
++
++// As operator new: the handler drops caches and opens the heap's reserve before a load is given up.
++Bundle::Inflated::Inflated(size_t n) : size(n) {
++    while (!(p = find(n))) {
++        const std::new_handler handler = std::get_new_handler();
++        if (!handler) throw std::bad_alloc();
++        handler();
++    }
 +}
 +
 +Bundle::Inflated::~Inflated() {
@@ -6405,7 +8846,12 @@ index e8b95c9..ba89805 100644
 +            if (p < s.mem || p >= s.mem + kSlot * kSlots) continue;
 +            s.used &= ~(1u << (size_t(p - s.mem) / kSlot));
 +            if (!s.used) {
-+                std::free(s.mem);
++                if (s.video) {
++                    spare().give_slab(s.mem);
++                    lent_cdram::bytes.fetch_sub(kSlot * kSlots, std::memory_order_acq_rel);
++                } else {
++                    std::free(s.mem);
++                }
 +                slabs().erase(slabs().begin() + std::ptrdiff_t(k));
 +            }
 +            return;
@@ -6448,10 +8894,118 @@ index e8b95c9..ba89805 100644
 +    }
 +};
 +
++// Compressed blocks in borrowed memory, the oldest overwritten first (Bundle::SpareMemory).
++struct BlockLoan {
++    using Key = std::pair<const Bundle*, size_t>;
++    struct Item {
++        Key key;
++        size_t at, size;
++    };
++    platform::Mutex m;
++    Bundle::SpareMemory memory{};
++    uint8_t* base = nullptr;
++    size_t cap = 0, head = 0;
++    std::deque<Item> order;                          // by age
++    std::map<Key, std::pair<size_t, size_t>> where;  // offset, size
++    unsigned reads = 0;                              // from the file since the reads last stopped
++    bool refused = false;                            // none to be had, or taken back: not asked for again in this load
++    uint64_t hits = 0, hit_bytes = 0, file_reads = 0, file_bytes = 0;
++    double hit_s = 0, file_s = 0;
++
++    static BlockLoan& get() {
++        static BlockLoan& l = *new BlockLoan;
++        return l;
++    }
++    bool find(const Bundle* b, size_t index, uint8_t* dst, size_t size) {
++        std::lock_guard<platform::Mutex> lk(m);
++        if (!base) return false;
++        const auto it = where.find({b, index});
++        if (it == where.end() || it->second.second != size) return false;
++        const double t0 = platform::now();
++        std::memcpy(dst, base + it->second.first, size);
++        hit_s += platform::now() - t0;
++        hits++;
++        hit_bytes += size;
++        // The CPU reads CDRAM uncached: if that is slower than the file here, no loan is worth having.
++        if (hits == 64 && file_bytes && hit_s * double(file_bytes) > file_s * double(hit_bytes)) {
++            RLOG("io", "lent memory is slower to read than the file: not used");
++            give_back();
++            memory.take = nullptr;
++        }
++        return true;
++    }
++    void pop() {
++        const Item& i = order.front();
++        const auto it = where.find(i.key);
++        if (it != where.end() && it->second.first == i.at) where.erase(it);
++        order.pop_front();
++    }
++    void add(const Bundle* b, size_t index, const uint8_t* src, size_t size, double seconds) {
++        std::lock_guard<platform::Mutex> lk(m);
++        file_reads++;
++        file_bytes += size;
++        file_s += seconds;
++        if (!base) {
++            if (!memory.take || refused || ++reads < Bundle::kLoanAfterReads) return;
++            base = static_cast<uint8_t*>(memory.take(Bundle::kLoanBytes, cap));
++            if (!base) {
++                refused = true;
++                return;
++            }
++            head = 0;
++            lent_cdram::bytes.fetch_add(cap, std::memory_order_acq_rel);
++        }
++        const size_t room = (size + 63) & ~size_t(63);
++        if (room > cap) return;
++        if (head + room > cap) {
++            while (!order.empty() && order.front().at >= head) pop();
++            head = 0;
++        }
++        while (!order.empty() && order.front().at >= head && order.front().at < head + room) pop();
++        std::memcpy(base + head, src, size);
++        order.push_back({{b, index}, head, size});
++        where[{b, index}] = {head, size};
++        head += room;
++    }
++    void forget(const Bundle* b) {
++        std::lock_guard<platform::Mutex> lk(m);
++        where.erase(where.lower_bound({b, 0}), where.upper_bound({b, SIZE_MAX}));
++    }
++    // With m held.
++    size_t give_back() {
++        const size_t had = base ? cap : 0;
++        if (base) memory.give(base);
++        base = nullptr;
++        cap = head = 0;
++        order.clear();
++        where.clear();
++        lent_cdram::bytes.fetch_sub(had, std::memory_order_acq_rel);
++        return had;
++    }
++    static void take_back() {
++        BlockLoan& l = get();
++        {
++            std::lock_guard<platform::Mutex> lk(l.m);
++            l.refused = true;
++            if (l.give_back()) RLOG("io", "the video memory lent to the loader went back to the device");
++        }
++        BlockPool& pool = BlockPool::get();
++        if (std::unique_lock<platform::Mutex> lk(pool.m, std::try_to_lock); lk.owns_lock()) pool.trim(0);
++    }
++};
++
++void Bundle::set_spare_memory(SpareMemory m) {
++    BlockLoan& l = BlockLoan::get();
++    std::lock_guard<platform::Mutex> lk(l.m);
++    l.memory = m;
++    Inflated::spare() = m;
++    lent_cdram::take_back.store(BlockLoan::take_back, std::memory_order_release);
++}
++
  namespace {
  
  enum : uint32_t {
-@@ -80,7 +186,12 @@ long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst
+@@ -80,7 +334,12 @@ long lz4_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst
              } while (b == 255);
          }
          if (match > dst_len - op) return -1;
@@ -6465,7 +9019,7 @@ index e8b95c9..ba89805 100644
      }
      return static_cast<long>(op);
  }
-@@ -193,21 +304,81 @@ std::unique_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
+@@ -193,21 +452,108 @@ std::unique_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
      return b;
  }
  
@@ -6493,7 +9047,11 @@ index e8b95c9..ba89805 100644
 -    cached_block_ = index;
 -    return true;
 +    packed_.resize(blk.compressed_size);
-+    if (!file_->read(blk.file_offset, packed_.data(), packed_.size())) return nullptr;
++    if (!BlockLoan::get().find(this, index, packed_.data(), packed_.size())) {
++        const double t0 = platform::now();
++        if (!file_->read(blk.file_offset, packed_.data(), packed_.size())) return nullptr;
++        BlockLoan::get().add(this, index, packed_.data(), packed_.size(), platform::now() - t0);
++    }
 +    {
 +        std::lock_guard<platform::Mutex> lk(pool.m);
 +        if (pool.loads % 32 == 0) {
@@ -6505,8 +9063,16 @@ index e8b95c9..ba89805 100644
 +        pool.trim(pool.limit > blk.uncompressed_size ? pool.limit - blk.uncompressed_size : 0);
 +    }
 +    auto data = std::make_shared<Inflated>(blk.uncompressed_size);
-+    if (!decompress(blk.flags & kCompressionMask, packed_.data(), packed_.size(), data->p, data->size, nullptr))
++    if (data->video) {  // LZ4 copies from what it wrote: in cached memory first
++        static platform::Mutex& m = *new platform::Mutex;
++        static uint8_t cached[128u << 10];
++        std::lock_guard<platform::Mutex> lk(m);
++        if (!decompress(blk.flags & kCompressionMask, packed_.data(), packed_.size(), cached, data->size, nullptr))
++            return nullptr;
++        std::memcpy(data->p, cached, data->size);
++    } else if (!decompress(blk.flags & kCompressionMask, packed_.data(), packed_.size(), data->p, data->size, nullptr)) {
 +        return nullptr;
++    }
 +    // One bundle's reads hold its mutex_, so nobody else added this block meanwhile.
 +    std::lock_guard<platform::Mutex> lk(pool.m);
 +    pool.items.push_front({this, index, data});
@@ -6517,6 +9083,7 @@ index e8b95c9..ba89805 100644
 +}
 +
 +Bundle::~Bundle() {
++    BlockLoan::get().forget(this);
 +    BlockPool& pool = BlockPool::get();
 +    std::lock_guard<platform::Mutex> lk(pool.m);
 +    for (auto it = pool.items.begin(); it != pool.items.end();) {
@@ -6542,9 +9109,23 @@ index e8b95c9..ba89805 100644
 +         static_cast<unsigned long long>(pool.loads), double(pool.inflated) / 1048576.0,
 +         static_cast<unsigned long long>(pool.hits), double(pool.bytes) / 1048576.0);
 +    pool.trim(0);
++    BlockLoan& loan = BlockLoan::get();
++    std::lock_guard<platform::Mutex> loan_lk(loan.m);
++    RLOG("io", "compressed blocks: %llu read from files (%.1f MiB in %.0f ms), %llu found in lent memory (%.1f MiB in "
++         "%.0f ms); %.1f MiB given back", static_cast<unsigned long long>(loan.file_reads),
++         double(loan.file_bytes) / 1048576.0, loan.file_s * 1000, static_cast<unsigned long long>(loan.hits),
++         double(loan.hit_bytes) / 1048576.0, loan.hit_s * 1000, double(loan.cap) / 1048576.0);
++    loan.give_back();
++    loan.reads = 0;
++    loan.refused = false;
 +}
 +
 +size_t Bundle::try_release_for_oom() noexcept {
++    BlockLoan& loan = BlockLoan::get();
++    if (std::unique_lock<platform::Mutex> loan_lk(loan.m, std::try_to_lock); loan_lk.owns_lock() && loan.base) {
++        loan.give_back();  // CDRAM: the C heap's reserve is made of it
++        loan.refused = true;
++    }
 +    BlockPool& pool = BlockPool::get();
 +    std::unique_lock<platform::Mutex> lk(pool.m, std::try_to_lock);
 +    if (!lk.owns_lock()) return 0;
@@ -6558,7 +9139,7 @@ index e8b95c9..ba89805 100644
      uint8_t* out = static_cast<uint8_t*>(dst);
      // Blocks are few (128 KB each for LZ4 bundles); a binary search keeps big bundles cheap.
      size_t lo = 0, hi = blocks_.size();
-@@ -217,12 +388,13 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
+@@ -217,12 +563,13 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
          else hi = mid;
      }
      for (size_t i = lo; len > 0; ++i) {
@@ -6575,7 +9156,7 @@ index e8b95c9..ba89805 100644
          offset += n;
          len -= n;
 diff --git a/runtime/serialize/bundle.h b/runtime/serialize/bundle.h
-index 2a5ba97..ee1efc2 100644
+index 2a5ba97..938d597 100644
 --- a/runtime/serialize/bundle.h
 +++ b/runtime/serialize/bundle.h
 @@ -10,8 +10,8 @@
@@ -6604,7 +9185,7 @@ index 2a5ba97..ee1efc2 100644
      struct Block {
          uint32_t uncompressed_size;
          uint32_t compressed_size;
-@@ -54,17 +56,31 @@ public:
+@@ -54,17 +56,44 @@ public:
      std::unique_ptr<IFile> open_entry(const Entry& e);
      // Reads len bytes of the uncompressed block stream at offset.
      bool read_stream(uint64_t offset, void* dst, size_t len);
@@ -6618,6 +9199,19 @@ index 2a5ba97..ee1efc2 100644
 +    static constexpr size_t kHeadroomBytes = 40u << 20;
 +    static constexpr unsigned kQuietFrames = 30;
 +    static void end_frame();
++    // Memory for the blocks as the file has them (compressed), which a load reads again and again once the pool above
++    // has dropped them: on the console, CDRAM the GPU doesn't use yet (core/lent_cdram.h). Asked for once a load has
++    // read kLoanAfterReads blocks, given back when the reads stop or the device wants it. `take` returns null for none.
++    struct SpareMemory {
++        void* (*take)(size_t want, size_t& got);
++        void (*give)(void* p);
++        // Slabs for the inflated blocks while less than kVideoSlabsUnder of the heap is free (null: none).
++        void* (*take_slab)(size_t bytes) = nullptr;
++        void (*give_slab)(void* p) = nullptr;
++    };
++    static void set_spare_memory(SpareMemory m);
++    static constexpr size_t kLoanBytes = 24u << 20, kVideoSlabsUnder = 8u << 20;
++    static constexpr unsigned kLoanAfterReads = 48;
 +    // For an out-of-memory handler: never blocks, returns the bytes freed.
 +    static size_t try_release_for_oom() noexcept;
  
@@ -6704,11 +9298,191 @@ index d0516f3..bc32e88 100644
  // For the dump tool: names of the classes above, by class id; nullptr if not bound.
  const char* bound_class_name(int32_t class_id);
  
+diff --git a/runtime/serialize/prefetch.h b/runtime/serialize/prefetch.h
+index 6d64c37..40aab3c 100644
+--- a/runtime/serialize/prefetch.h
++++ b/runtime/serialize/prefetch.h
+@@ -122,6 +122,7 @@ public:
+         c.ranges = run.ranges;
+         c.read.assign(c.ranges.size(), false);
+         c.left = c.ranges.size();
++        c.added_at = now_ns();
+         {
+             std::lock_guard<platform::Mutex> rk(registry().m);
+             registry().stores.insert(this);
+@@ -179,12 +180,14 @@ public:
+         return offset >= it->offset && offset + len <= it->offset + it->size;
+     }
+ 
+-    // Frees the chunks whose objects have all been read, at least kUsedKeepNs ago (`now`). Returns the bytes.
+-    size_t evict_used(uint64_t now) {
++    // Frees the chunks whose objects have all been read, at least kUsedKeepNs ago (`now`), and those read more than
++    // `unused_keep` ago whether used or not. Returns the bytes.
++    size_t evict_used(uint64_t now, uint64_t unused_keep = UINT64_MAX) {
+         std::lock_guard<platform::Mutex> lk(m_);
+         size_t freed = 0;
+         for (auto it = chunks_.begin(); it != chunks_.end();) {
+-            if (it->used_at && now - it->used_at >= kUsedKeepNs) {
++            if ((it->used_at && now > it->used_at && now - it->used_at >= kUsedKeepNs) ||
++                (now > it->added_at && now - it->added_at > unused_keep)) {
+                 freed += size_t(it->size);
+                 it = chunks_.erase(it);
+             } else {
+@@ -227,6 +230,7 @@ private:
+         std::vector<Range> ranges;  // sorted by offset
+         std::vector<bool> read;
+         size_t left = 0;
++        uint64_t added_at = 0;
+         uint64_t used_at = 0;  // when the last of its objects was read (now_ns), 0 before
+     };
+     mutable platform::Mutex m_;
+@@ -237,11 +241,11 @@ private:
+ };
+ 
+ // evict_used() on every Store; returns the bytes freed. Any thread.
+-inline size_t evict_used_everywhere() {
++inline size_t evict_used_everywhere(uint64_t unused_keep = UINT64_MAX) {
+     const uint64_t now = now_ns();
+     std::lock_guard<platform::Mutex> lk(registry().m);
+     size_t freed = 0;
+-    for (Store* s : registry().stores) freed += s->evict_used(now);
++    for (Store* s : registry().stores) freed += s->evict_used(now, unused_keep);
+     return freed;
+ }
+ 
 diff --git a/runtime/serialize/serialized_file.cpp b/runtime/serialize/serialized_file.cpp
-index 77a256b..8eb0d05 100644
+index 77a256b..4262813 100644
 --- a/runtime/serialize/serialized_file.cpp
 +++ b/runtime/serialize/serialized_file.cpp
-@@ -430,7 +430,10 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
+@@ -147,25 +147,66 @@ bool SerializedFile::parse(SchemaSet* schemas, std::string* error) {
+     return true;
+ }
+ 
++void ObjectTable::assign(std::vector<ObjectInfo>&& v, bool cold) {
++    clear();
++    size_ = v.size();
++    const size_t bytes = size_ * sizeof(ObjectInfo);
++    if (auto take = cold_memory::take.load(std::memory_order_acquire); cold && take && bytes >= kColdBytes) {
++        if ((cold_ = take(bytes))) {
++            steps_.reserve(size_ / kStep + 1);
++            for (size_t i = 0; i < size_; i += kStep) steps_.push_back(v[i].path_id);
++            std::memcpy(cold_, v.data(), bytes);
++            data_ = static_cast<const ObjectInfo*>(cold_);
++            std::vector<ObjectInfo>().swap(v);
++            return;
++        }
++    }
++    own_ = std::move(v);
++    data_ = own_.data();
++}
++
++void ObjectTable::clear() {
++    if (cold_)
++        if (auto give = cold_memory::give.load(std::memory_order_acquire)) give(cold_);
++    cold_ = nullptr;
++    data_ = nullptr;
++    size_ = 0;
++    std::vector<ObjectInfo>().swap(own_);
++    std::vector<int64_t>().swap(steps_);
++}
++
++const ObjectInfo* ObjectTable::lower_bound(int64_t path_id) const {
++    const ObjectInfo *first = begin(), *last = end();
++    if (!steps_.empty()) {
++        // The record is after the last step below path_id, and at most at the next one.
++        const size_t k = size_t(std::lower_bound(steps_.begin(), steps_.end(), path_id) - steps_.begin());
++        if (k == 0) return first;
++        last = first + std::min(size_, k * kStep);
++        first += (k - 1) * kStep;
++    }
++    return std::lower_bound(first, last, path_id, [](const ObjectInfo& o, int64_t id) { return o.path_id < id; });
++}
++
+ bool SerializedFile::parse_objects(ByteReader& r, std::string* error) {
+     int32_t object_count = r.i32();
+     if (!r.ok() || object_count < 0 || static_cast<size_t>(object_count) > r.remaining())
+         return fail(error, "bad object count");
+-    objects_.resize(static_cast<size_t>(object_count));
++    std::vector<ObjectInfo> objects(static_cast<size_t>(object_count));
++    objects_.clear();
+     overflow_offsets_.clear();
+     overflow_sizes_.clear();
+     overflow_types_.clear();
+     sorted_indices_.clear();
+     objects_sorted_ = true;
+     for (uint32_t idx = 0; idx < static_cast<uint32_t>(object_count); ++idx) {
+-        ObjectInfo& o = objects_[idx];
++        ObjectInfo& o = objects[idx];
+         if (big_id_enabled_) o.path_id = r.i64();
+         else if (format_ < 14) o.path_id = r.i32();
+         else {
+             r.align(4);
+             o.path_id = r.i64();
+         }
+-        if (idx > 0 && objects_[idx - 1].path_id >= o.path_id) objects_sorted_ = false;
++        if (idx > 0 && objects[idx - 1].path_id >= o.path_id) objects_sorted_ = false;
+         const uint64_t start = format_ >= 22 ? r.u64() : r.u32();
+         if (data_offset_ > file_->size() || start > file_->size() - data_offset_)
+             return fail(error, "object data out of range");
+@@ -221,19 +262,20 @@ bool SerializedFile::parse_objects(ByteReader& r, std::string* error) {
+     if (!r.ok()) return fail(error, "truncated object table");
+ 
+     if (!objects_sorted_) {
+-        sorted_indices_.resize(objects_.size());
+-        for (uint32_t i = 0; i < objects_.size(); ++i) sorted_indices_[i] = i;
+-        std::sort(sorted_indices_.begin(), sorted_indices_.end(), [this](uint32_t a, uint32_t b) {
+-            const int64_t pa = objects_[a].path_id, pb = objects_[b].path_id;
++        sorted_indices_.resize(objects.size());
++        for (uint32_t i = 0; i < objects.size(); ++i) sorted_indices_[i] = i;
++        std::sort(sorted_indices_.begin(), sorted_indices_.end(), [&objects](uint32_t a, uint32_t b) {
++            const int64_t pa = objects[a].path_id, pb = objects[b].path_id;
+             return pa != pb ? pa < pb : a < b;
+         });
+     }
++    objects_.assign(std::move(objects), objects_sorted_ && !bundle_scene);
+     objects_released_ = false;
+     return true;
+ }
+ 
+ void SerializedFile::release_object_table() {
+-    std::vector<ObjectInfo>().swap(objects_);
++    objects_.clear();
+     std::vector<uint32_t>().swap(sorted_indices_);
+     std::vector<std::pair<uint32_t, uint64_t>>().swap(overflow_offsets_);
+     std::vector<std::pair<uint32_t, uint32_t>>().swap(overflow_sizes_);
+@@ -282,14 +324,14 @@ bool SerializedFile::parse_type(ByteReader& r, bool is_ref, SerializedType& t) {
+         }
+         if (format_ >= 21) {
+             if (is_ref) {
+-                r.cstr(t.class_name);
+-                r.cstr(t.name_space);
+-                r.cstr(t.assembly_name);
++                t.names.reset(new SerializedType::Names());
++                r.cstr(t.names->class_name);
++                r.cstr(t.names->name_space);
++                r.cstr(t.names->assembly_name);
+             } else {
+                 int32_t n = r.i32();
+                 if (n < 0 || static_cast<size_t>(n) > r.remaining() / 4) { r.fail(); return false; }
+-                t.dependencies.resize(static_cast<size_t>(n));
+-                for (int32_t& d : t.dependencies) d = r.i32();
++                r.skip(static_cast<size_t>(n) * 4);  // the ref types it depends on
+             }
+         }
+     }
+@@ -298,9 +340,8 @@ bool SerializedFile::parse_type(ByteReader& r, bool is_ref, SerializedType& t) {
+ 
+ const ObjectInfo* SerializedFile::find(int64_t path_id) const {
+     if (objects_sorted_) {
+-        auto it = std::lower_bound(objects_.begin(), objects_.end(), path_id,
+-                                   [](const ObjectInfo& o, int64_t id) { return o.path_id < id; });
+-        return (it != objects_.end() && it->path_id == path_id) ? &(*it) : nullptr;
++        const ObjectInfo* it = objects_.lower_bound(path_id);
++        return (it != objects_.end() && it->path_id == path_id) ? it : nullptr;
+     }
+     auto it = std::upper_bound(sorted_indices_.begin(), sorted_indices_.end(), path_id,
+                                [this](int64_t id, uint32_t idx) { return id < objects_[idx].path_id; });
+@@ -430,7 +471,10 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
      l.hash_checked = true;
      const SerializedType* t =
          type_index >= 0 && static_cast<size_t>(type_index) < types_.size() ? &types_[static_cast<size_t>(type_index)] : nullptr;
@@ -6720,11 +9494,100 @@ index 77a256b..8eb0d05 100644
          l.tree = t->tree.get();
          l.source = TypeLayout::Source::Embedded;
          l.hash_ok = true;
+@@ -461,7 +505,7 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
+ SerializedFile::MemoryStats SerializedFile::memory_stats() const {
+     MemoryStats m;
+     m.object_count = objects_.size();
+-    m.index.add(objects_.capacity() * sizeof(ObjectInfo));
++    if (!objects_.cold()) m.index.add(objects_.capacity() * sizeof(ObjectInfo));
+     m.index.add(sorted_indices_.capacity() * sizeof(uint32_t));
+     m.index.add(overflow_offsets_.capacity() * sizeof(std::pair<uint32_t, uint64_t>));
+     m.index.add(overflow_sizes_.capacity() * sizeof(std::pair<uint32_t, uint32_t>));
+@@ -475,10 +519,11 @@ SerializedFile::MemoryStats SerializedFile::memory_stats() const {
+         m.types.add(tv.capacity() * sizeof(SerializedType));
+         for (const auto& t : tv) {
+             if (t.tree) m.types.add(t.tree->memory_bytes());
+-            m.types.add(t.dependencies.capacity() * sizeof(int32_t));
+-            m.types.add(string_heap_bytes(t.class_name));
+-            m.types.add(string_heap_bytes(t.name_space));
+-            m.types.add(string_heap_bytes(t.assembly_name));
++            if (!t.names) continue;
++            m.types.add(sizeof(SerializedType::Names));
++            m.types.add(string_heap_bytes(t.names->class_name));
++            m.types.add(string_heap_bytes(t.names->name_space));
++            m.types.add(string_heap_bytes(t.names->assembly_name));
+         }
+     };
+     add_types(types_);
 diff --git a/runtime/serialize/serialized_file.h b/runtime/serialize/serialized_file.h
-index c2cb724..15be6df 100644
+index c2cb724..44d1e44 100644
 --- a/runtime/serialize/serialized_file.h
 +++ b/runtime/serialize/serialized_file.h
-@@ -95,6 +95,12 @@ public:
+@@ -18,6 +18,7 @@
+ #include "serialize/io.h"
+ #include "serialize/prefetch.h"
+ #include "serialize/typetree.h"
++#include "core/cold_memory.h"
+ #include "core/mutex.h"
+ 
+ namespace radical::serialize {
+@@ -38,9 +39,12 @@ struct SerializedType {
+     uint8_t script_id[16] = {};
+     uint8_t old_type_hash[16] = {};
+     std::unique_ptr<TypeTree> tree;  // embedded type tree, when the file has them
+-    std::vector<int32_t> dependencies;  // 21+: indices into ref types
+-    // ref types only (format 20+): the managed class this entry describes
+-    std::string class_name, name_space, assembly_name;
++    // ref types only (format 20+): the managed class this entry describes. Apart: a game's files list tens of thousands
++    // of types, nearly all without one.
++    struct Names {
++        std::string class_name, name_space, assembly_name;
++    };
++    std::unique_ptr<Names> names;
+ };
+ 
+ // Compact 16-byte object index record. Values that exceed the inline bit widths (files with
+@@ -60,6 +64,39 @@ struct ObjectInfo {
+ };
+ static_assert(sizeof(ObjectInfo) == 16, "ObjectInfo must stay 16 bytes");
+ 
++// A file's object records, in file order. Set once: a big table goes to cold_memory where there is some.
++class ObjectTable {
++public:
++    ObjectTable() = default;
++    ObjectTable(const ObjectTable&) = delete;
++    ObjectTable& operator=(const ObjectTable&) = delete;
++    ~ObjectTable() { clear(); }
++
++    static constexpr size_t kColdBytes = 32u << 10;
++    // `cold`: the table is kept, not read whole again and again.
++    void assign(std::vector<ObjectInfo>&& v, bool cold);
++    void clear();
++
++    const ObjectInfo* data() const { return data_; }
++    const ObjectInfo* begin() const { return data_; }
++    const ObjectInfo* end() const { return data_ + size_; }
++    const ObjectInfo& operator[](size_t i) const { return data_[i]; }
++    size_t size() const { return size_; }
++    bool empty() const { return size_ == 0; }
++    size_t capacity() const { return cold_ ? size_ : own_.capacity(); }
++    bool cold() const { return cold_ != nullptr; }
++    // The first record whose path id is not below `path_id`, in a table sorted by it.
++    const ObjectInfo* lower_bound(int64_t path_id) const;
++
++private:
++    static constexpr size_t kStep = 64;
++    std::vector<ObjectInfo> own_;
++    void* cold_ = nullptr;
++    const ObjectInfo* data_ = nullptr;
++    size_t size_ = 0;
++    std::vector<int64_t> steps_;  // cold: every kStep-th path id, so a search reads little of the slow memory
++};
++
+ struct ScriptRef {
+     int32_t file_index = 0;  // 0 = this file, n = externals()[n - 1]
+     int64_t path_id = 0;
+@@ -95,6 +132,12 @@ public:
      static bool looks_serialized(IFile& file);
  
      const std::string& name() const { return name_; }
@@ -6737,8 +9600,40 @@ index c2cb724..15be6df 100644
      uint32_t format() const { return format_; }
      bool big_endian() const { return big_endian_; }
      uint64_t file_size() const { return file_size_; }
+@@ -107,7 +150,7 @@ public:
+ 
+     const std::vector<SerializedType>& types() const { return types_; }
+     const std::vector<SerializedType>& ref_types() const { return ref_types_; }
+-    const std::vector<ObjectInfo>& objects() const { return objects_; }
++    const ObjectTable& objects() const { return objects_; }
+     const std::vector<ScriptRef>& scripts() const { return scripts_; }
+     const std::vector<External>& externals() const { return externals_; }
+ 
+@@ -188,7 +231,7 @@ private:
+ 
+     std::vector<SerializedType> types_;
+     std::vector<SerializedType> ref_types_;
+-    std::vector<ObjectInfo> objects_;
++    ObjectTable objects_;
+     std::vector<std::pair<uint32_t, uint64_t>> overflow_offsets_;
+     std::vector<std::pair<uint32_t, uint32_t>> overflow_sizes_;
+     std::vector<OverflowType> overflow_types_;
+diff --git a/runtime/serialize/value.cpp b/runtime/serialize/value.cpp
+index 07f5aea..cda5962 100644
+--- a/runtime/serialize/value.cpp
++++ b/runtime/serialize/value.cpp
+@@ -74,7 +74,8 @@ struct Walker {
+         const Value* asmv = type->field(t, "asm");
+         if (!cls || !ns || !asmv) return nullptr;
+         for (const SerializedType& rt : *opt.ref_types)
+-            if (rt.class_name == cls->s && rt.name_space == ns->s && rt.assembly_name == asmv->s) return &rt;
++            if (rt.names && rt.names->class_name == cls->s && rt.names->name_space == ns->s && rt.names->assembly_name == asmv->s)
++                return &rt;
+         return nullptr;
+     }
+ 
 diff --git a/tests/core/vita_heap_test.cpp b/tests/core/vita_heap_test.cpp
-index e7e02a1..d327a0f 100644
+index e7e02a1..2ee17dd 100644
 --- a/tests/core/vita_heap_test.cpp
 +++ b/tests/core/vita_heap_test.cpp
 @@ -21,6 +21,7 @@ void verify(bool condition, const char* expression, int line) {
@@ -6781,7 +9676,39 @@ index e7e02a1..d327a0f 100644
          blocks.erase(uid);
      }
  };
-@@ -118,6 +129,29 @@ void semantics() {
+@@ -92,6 +103,31 @@ void growth() {
+     FakeKernel::max_block = SIZE_MAX;
+ }
+ 
++// With no block to be had, each partition uses the holes of the other one; with room to grow it keeps to its own.
++void sharing_when_full() {
++    NativeHeap h;
++    const size_t before = FakeKernel::remaining;
++    void* temp = h.allocate(256 * 1024);
++    void* tiny = h.allocate(64);
++    check(temp && tiny && h.committed() == 8 * MiB);
++    FakeKernel::remaining = user_reserve;
++    std::vector<void*> objects;
++    while (void* p = h.allocate(1000)) objects.push_back(p);
++    check(objects.size() * 1000 > 7 * MiB && h.committed() == 8 * MiB);
++    size_t in_small = 0, in_buffers = 0;
++    h.idle(in_small, in_buffers);
++    check(in_small < 64 * 1024 && in_buffers < 64 * 1024);
++    for (void* p : objects) h.free(p);
++    std::vector<void*> big;
++    while (void* p = h.allocate(64 * 1024)) big.push_back(p);
++    check(big.size() * 64 * 1024 > 7 * MiB && h.committed() == 8 * MiB);
++    for (void* p : big) h.free(p);
++    h.free(temp);
++    h.free(tiny);
++    FakeKernel::remaining = before;
++    check(!h.committed() && !h.live());
++}
++
+ void semantics() {
+     NativeHeap h;
+     check(!h.allocate(SIZE_MAX) && !h.calloc(SIZE_MAX / 2 + 1, 2));
+@@ -118,6 +154,29 @@ void semantics() {
      check(!h.live() && !h.committed());
      FakeKernel::remaining = user_reserve;
      check(!h.allocate(1));
@@ -6811,6 +9738,14 @@ index e7e02a1..d327a0f 100644
      FakeKernel::remaining = 0;
      check(!h.allocate(1));
      FakeKernel::remaining = 320 * MiB;
+@@ -155,6 +214,7 @@ void churn() {
+ 
+ int main() {
+     growth();
++    sharing_when_full();
+     semantics();
+     churn();
+ }
 diff --git a/tools/dn2cpp-radical/Program.cs b/tools/dn2cpp-radical/Program.cs
 index f57ee71..09bc8aa 100644
 --- a/tools/dn2cpp-radical/Program.cs

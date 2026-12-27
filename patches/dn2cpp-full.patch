@@ -20,6 +20,49 @@ index d6fc8ff..956e002 100644
          if(EMSCRIPTEN)
              # No GC_THREADS — the wasm build is single-threaded; upstream's
              # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but
+diff --git a/runtime/core/dn2cpp_casts.cpp b/runtime/core/dn2cpp_casts.cpp
+index 06a7af7..61134fd 100644
+--- a/runtime/core/dn2cpp_casts.cpp
++++ b/runtime/core/dn2cpp_casts.cpp
+@@ -1025,7 +1025,38 @@ const void** dn2cpp_try_resolve_interface(const Dn2CppTypeInfo* t, const Dn2CppT
+     dn2cpp_slot_missing_report_named("virtual", slotDesc, nullptr, nullptr);
+ }
+ 
++// The (type, interface) pairs already answered, by hash; a place is filled once, by the first pair that lands there.
++namespace {
++struct Dn2CppResolvedInterface
++{
++    const Dn2CppTypeInfo* type;
++    const Dn2CppTypeInfo* itf;
++    const void** slots;
++};
++}
++static std::atomic<const Dn2CppResolvedInterface*> g_resolved_interfaces[1024];
++
++static const void** dn2cpp_resolve_interface_slow(const Dn2CppTypeInfo* t, const Dn2CppTypeInfo* itf);
++
+ const void** dn2cpp_resolve_interface(const Dn2CppTypeInfo* t, const Dn2CppTypeInfo* itf)
++{
++    auto& place = g_resolved_interfaces[((uint32_t(reinterpret_cast<uintptr_t>(t) >> 2) * 2654435761u
++        ^ uint32_t(reinterpret_cast<uintptr_t>(itf) >> 2)) * 2654435761u) >> 22];
++    // Reached only through the pointer just loaded: no barrier needed to see its fields.
++    const auto* known = place.load(std::memory_order_relaxed);
++    if (known != nullptr && known->type == t && known->itf == itf)
++        return known->slots;
++    const void** slots = dn2cpp_resolve_interface_slow(t, itf);
++    if (known == nullptr)
++    {
++        auto* node = new Dn2CppResolvedInterface{ t, itf, slots };
++        if (!place.compare_exchange_strong(known, node, std::memory_order_release, std::memory_order_relaxed))
++            delete node;
++    }
++    return slots;
++}
++
++static const void** dn2cpp_resolve_interface_slow(const Dn2CppTypeInfo* t, const Dn2CppTypeInfo* itf)
+ {
+     // The fast path is spelled out here rather than reached through
+     // dn2cpp_try_resolve_interface: this is the per-call-site dispatch entry
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
 index a5f30a7..463ac34 100644
 --- a/runtime/core/dn2cpp_core.h
@@ -244,7 +287,7 @@ index 153d6e7..ecdfb7f 100644
          {
              if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index a8cca80..75781e0 100644
+index a8cca80..94149d3 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -356,7 +399,22 @@ index a8cca80..75781e0 100644
  #ifdef __EMSCRIPTEN__
      // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
      // (gcconfig.h: DATASTART == DATAEND), so no data-segment global — neither a
-@@ -1189,8 +1273,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
+@@ -1135,7 +1219,14 @@ void* dn2cpp_alloc_atomic(size_t size)
+     void* p = std::malloc(size);
+ #endif
+     if (p == nullptr)
++    {
++#ifdef DN2CPP_USE_BOEHM_GC
++        dn2cpp_diag_printf("GC: no room for %u bytes: heap %u KiB, of which free %u KiB",
++            static_cast<unsigned>(size), static_cast<unsigned>(GC_get_heap_size() >> 10),
++            static_cast<unsigned>(GC_get_free_bytes() >> 10));
++#endif
+         dn2cpp_fail("OutOfMemoryException");
++    }
+     gc_account_alloc(size);
+     return p;
+ }
+@@ -1189,8 +1280,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
  {
      if (bytes == 0)
          return;
@@ -366,7 +424,7 @@ index a8cca80..75781e0 100644
  }
  
  int dn2cpp_gc_kernel_write_unsafe(const void* p)
-@@ -1355,6 +1439,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1355,6 +1446,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
      // (mixing the two allocator families corrupts the heap on Windows).
  #if defined(_WIN32)
      void* p = _aligned_malloc(rounded, effAlign);
@@ -375,7 +433,7 @@ index a8cca80..75781e0 100644
  #elif defined(__ANDROID__)
      // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
      // from a much lower API and is freed with plain free() just like
-@@ -1567,6 +1653,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
+@@ -1567,6 +1660,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
      }
  }
  
@@ -401,7 +459,7 @@ index a8cca80..75781e0 100644
  void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
  {
      // Fast path: claim a ring slot only when there is room (a CAS claim, not a
-@@ -1584,6 +1689,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1584,6 +1696,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
              // exceeds any fixed capacity, and real .NET's f-reachable queue
              // never drops or blocks.
              dn2cpp_finalizer_spill_push(static_cast<Dn2CppObject*>(obj));
@@ -411,7 +469,7 @@ index a8cca80..75781e0 100644
              return;
          }
          // Release-store publishes obj: it pairs with the finalizer thread's
-@@ -1593,11 +1701,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1593,11 +1708,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
          // drained and cleared.
          if (g_finalizer_head.compare_exchange_weak(h, h + 1, std::memory_order_relaxed))
          {
@@ -428,7 +486,7 @@ index a8cca80..75781e0 100644
              return;
          }
      }
-@@ -2126,7 +2237,30 @@ void dn2cpp_finalizer_thread_main()
+@@ -2126,7 +2244,30 @@ void dn2cpp_finalizer_thread_main()
                  dn2cpp_scrub_stack();
                  ranSinceIdle = false;
              }
@@ -459,7 +517,7 @@ index a8cca80..75781e0 100644
              continue;
          }
          // Clear the slot before running the finalizer: a wrapped producer can
-@@ -2159,6 +2293,10 @@ void dn2cpp_ensure_finalizer_thread()
+@@ -2159,6 +2300,10 @@ void dn2cpp_ensure_finalizer_thread()
      std::call_once(once, [] {
          g_finalizer_ring = static_cast<std::atomic<Dn2CppObject*>*>(
              GC_MALLOC_UNCOLLECTABLE(sizeof(std::atomic<Dn2CppObject*>) * kFinalizerRingCapacity));
@@ -470,7 +528,7 @@ index a8cca80..75781e0 100644
      });
      // Manual-drain mode (Godot): no background thread — the ring is drained
      // on the calling thread via dn2cpp_gc_drain_finalizers(). The GC callback
-@@ -2193,6 +2331,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
+@@ -2193,6 +2338,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
              return 0;
      }
      g_finalizer_stop.store(1, std::memory_order_release);
@@ -480,7 +538,7 @@ index a8cca80..75781e0 100644
      while (g_finalizer_exited.load(std::memory_order_acquire) == 0)
      {
          if (!infinite && std::chrono::steady_clock::now() >= deadline)
-@@ -2389,6 +2530,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
+@@ -2389,6 +2537,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
  }
  #endif
  
@@ -498,7 +556,7 @@ index a8cca80..75781e0 100644
  void dn2cpp_gc_collect()
  {
  #ifdef DN2CPP_USE_BOEHM_GC
-@@ -2849,8 +3001,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
+@@ -2849,8 +3008,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
      // The ephemeron read contract: the dependent is handed out only while the
      // target is still alive (a collected/nulled target yields (null, null)).
      Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
@@ -509,7 +567,7 @@ index a8cca80..75781e0 100644
      return target;
  }
  
-@@ -3081,3 +3234,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3081,3 +3241,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
@@ -849,6 +907,75 @@ index 42cc40d..9df245f 100644
  
  inline bool dn2cpp_metadata_is_method_delta(const void* data)
  {
+diff --git a/runtime/core/dn2cpp_runtime.cpp b/runtime/core/dn2cpp_runtime.cpp
+index 7ba933b..1c01166 100644
+--- a/runtime/core/dn2cpp_runtime.cpp
++++ b/runtime/core/dn2cpp_runtime.cpp
+@@ -685,14 +685,10 @@ int32_t dn2cpp_object_equals_default(Dn2CppObject* a, Dn2CppObject* b)
+     return dn2cpp_object_equals_virtual(a, b);
+ }
+ 
+-int32_t dn2cpp_object_equals_default_t(Dn2CppObject* a, Dn2CppObject* b,
+-                                       const Dn2CppTypeInfo* elementType)
++// The IEquatable<T> that T itself declares (or a base of it for T), or null. Found by name once a type: a lookup in a
++// dictionary asks for every key it compares.
++static const Dn2CppTypeInfo* dn2cpp_find_own_equatable(const Dn2CppTypeInfo* elementType)
+ {
+-    if (a == nullptr || b == nullptr)
+-        return a == b ? 1 : 0;
+-    if (elementType == &dn2cpp_string_type)
+-        return dn2cpp_string_equals(reinterpret_cast<Dn2CppString*>(a),
+-                                    reinterpret_cast<Dn2CppString*>(b));
+     for (const Dn2CppTypeInfo* owner = elementType; owner != nullptr; owner = owner->base)
+     {
+         int32_t count;
+@@ -705,11 +701,43 @@ int32_t dn2cpp_object_equals_default_t(Dn2CppObject* a, Dn2CppObject* b,
+                 || itf->genericArgs[0] != elementType
+                 || std::strcmp(itf->genericDef->name, "System.IEquatable`1") != 0)
+                 continue;
+-            const void** slots = dn2cpp_resolve_interface(a->type, itf);
+-            return ((int32_t (*)(Dn2CppObject*, Dn2CppObject*))slots[0])(a, b);
++            return itf;
+         }
+     }
+-    return dn2cpp_object_equals_virtual(a, b);
++    return nullptr;
++}
++
++static const Dn2CppTypeInfo* dn2cpp_own_equatable(const Dn2CppTypeInfo* elementType)
++{
++    struct Known { const Dn2CppTypeInfo* type; const Dn2CppTypeInfo* itf; };
++    static std::atomic<const Known*> places[256];
++    auto& place = places[(uint32_t(reinterpret_cast<uintptr_t>(elementType) >> 2) * 2654435761u) >> 24];
++    const Known* known = place.load(std::memory_order_relaxed);
++    if (known != nullptr && known->type == elementType)
++        return known->itf;
++    const Dn2CppTypeInfo* itf = dn2cpp_find_own_equatable(elementType);
++    if (known == nullptr)
++    {
++        auto* node = new Known{ elementType, itf };
++        if (!place.compare_exchange_strong(known, node, std::memory_order_release, std::memory_order_relaxed))
++            delete node;
++    }
++    return itf;
++}
++
++int32_t dn2cpp_object_equals_default_t(Dn2CppObject* a, Dn2CppObject* b,
++                                       const Dn2CppTypeInfo* elementType)
++{
++    if (a == nullptr || b == nullptr)
++        return a == b ? 1 : 0;
++    if (elementType == &dn2cpp_string_type)
++        return dn2cpp_string_equals(reinterpret_cast<Dn2CppString*>(a),
++                                    reinterpret_cast<Dn2CppString*>(b));
++    const Dn2CppTypeInfo* itf = dn2cpp_own_equatable(elementType);
++    if (itf == nullptr)
++        return dn2cpp_object_equals_virtual(a, b);
++    const void** slots = dn2cpp_resolve_interface(a->type, itf);
++    return ((int32_t (*)(Dn2CppObject*, Dn2CppObject*))slots[0])(a, b);
+ }
+ 
+ int32_t dn2cpp_default_equality_comparer_equals_nongeneric(Dn2CppObject* comparer,
 diff --git a/runtime/core/dn2cpp_tasks.cpp b/runtime/core/dn2cpp_tasks.cpp
 index 9a6948a..31a3607 100644
 --- a/runtime/core/dn2cpp_tasks.cpp
@@ -1021,6 +1148,48 @@ index b4e6977..7d64ea4 100644
      }
  }
  
+diff --git a/runtime/core/dn2cpp_typeinfo.cpp b/runtime/core/dn2cpp_typeinfo.cpp
+index 2e7ef83..eeee2c0 100644
+--- a/runtime/core/dn2cpp_typeinfo.cpp
++++ b/runtime/core/dn2cpp_typeinfo.cpp
+@@ -77,9 +77,37 @@ static Dn2CppObject* dn2cpp_find_default_equality_comparer(const Dn2CppDefaultCo
+     return nullptr;
+ }
+ 
++// The list above in a big game is some hundred nodes long, each its own cache miss on a console. The nodes already
++// found, by a hash of their interface; a place is filled once. A reader reaches a node only through the pointer it
++// loaded, so its fields are visible without a barrier.
++static std::atomic<const Dn2CppDefaultComparerNode*> g_default_comparer_places[256];
++
++static Dn2CppObject* dn2cpp_default_equality_comparer_slow(const Dn2CppTypeInfo* comparerType,
++                                                           const Dn2CppTypeInfo* genericInterface,
++                                                           const Dn2CppTypeInfo* nongenericInterface);
++
+ Dn2CppObject* dn2cpp_default_equality_comparer(const Dn2CppTypeInfo* comparerType,
+                                                const Dn2CppTypeInfo* genericInterface,
+                                                const Dn2CppTypeInfo* nongenericInterface)
++{
++    auto& place = g_default_comparer_places[(uint32_t(reinterpret_cast<uintptr_t>(genericInterface) >> 2) * 2654435761u) >> 24];
++    const auto* known = place.load(std::memory_order_relaxed);
++    if (known != nullptr && known->genericInterface == genericInterface)
++        return known->comparer;
++    Dn2CppObject* comparer = dn2cpp_default_equality_comparer_slow(comparerType, genericInterface, nongenericInterface);
++    if (known == nullptr)
++        for (const auto* n = g_default_equality_comparers.load(std::memory_order_acquire); n != nullptr; n = n->next)
++            if (n->genericInterface == genericInterface)
++            {
++                place.store(n, std::memory_order_release);
++                break;
++            }
++    return comparer;
++}
++
++static Dn2CppObject* dn2cpp_default_equality_comparer_slow(const Dn2CppTypeInfo* comparerType,
++                                                           const Dn2CppTypeInfo* genericInterface,
++                                                           const Dn2CppTypeInfo* nongenericInterface)
+ {
+     if (auto* hit = dn2cpp_find_default_equality_comparer(
+             g_default_equality_comparers.load(std::memory_order_acquire), genericInterface))
 diff --git a/runtime/core/dn2cpp_wait_condition.h b/runtime/core/dn2cpp_wait_condition.h
 index 689bd02..b9be5ad 100644
 --- a/runtime/core/dn2cpp_wait_condition.h
@@ -3789,8 +3958,37 @@ index 5c9970a..f722aab 100644
 +    /// the BCL here is CoreCLR's, whose float32 code assumes float32 rounding.</summary>
 +    Mono,
 +}
+diff --git a/third_party/bdwgc-upstream/allchblk.c b/third_party/bdwgc-upstream/allchblk.c
+index 6d31968..f2bc352 100644
+--- a/third_party/bdwgc-upstream/allchblk.c
++++ b/third_party/bdwgc-upstream/allchblk.c
+@@ -36,6 +36,12 @@
+                 /* listed block.  Must be >= HBLKSIZE.                  */
+ 
+ 
++#ifdef RADICAL_GC_EXPAND_LITTLE
++  /* A large object may lie on black-listed pages: set by GC_alloc_large  */
++  /* when no other free block is left and memory is short.                */
++  STATIC GC_bool GC_accept_black_listed = FALSE;
++#endif
++
+ # define UNIQUE_THRESHOLD 32
+         /* Sizes up to this many HBLKs each have their own free list    */
+ # define HUGE_THRESHOLD 256
+@@ -833,6 +839,11 @@ GC_allochblk_nth(size_t sz, int kind, unsigned flags, int n, int may_split)
+                   GC_large_alloc_warn_suppressed = 0;
+                 }
+                 size_avail = orig_avail;
++#             ifdef RADICAL_GC_EXPAND_LITTLE
++                } else if (GC_accept_black_listed
++                           && size_needed > (signed_word)MAX_BLACK_LIST_ALLOC) {
++                  size_avail = orig_avail;
++#             endif
+               } else if (size_avail == 0
+                          && size_needed == (signed_word)HBLKSIZE
+                          && IS_MAPPED(hhdr)) {
 diff --git a/third_party/bdwgc-upstream/alloc.c b/third_party/bdwgc-upstream/alloc.c
-index 9627c79..61cb889 100644
+index 9627c79..0351bf2 100644
 --- a/third_party/bdwgc-upstream/alloc.c
 +++ b/third_party/bdwgc-upstream/alloc.c
 @@ -268,7 +268,7 @@ GC_API GC_stop_func GC_CALL GC_get_stop_func(void)
@@ -3802,6 +4000,78 @@ index 9627c79..61cb889 100644
      GET_TIME(current_time);
      time_diff = MS_TIME_DIFF(current_time,GC_start_time);
      nsec_diff = NS_FRAC_TIME_DIFF(current_time, GC_start_time);
+@@ -1698,9 +1698,27 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
+       }
+     }
+ 
++#   ifdef RADICAL_GC_COLLECT_BEFORE_EXPAND
++      /* The heap never shrinks: with little memory left for it, collect  */
++      /* first in incremental mode too, if there is something to find.    */
++      /* GC_bytes_allocd is then 0, so the next call expands.             */
++      if (GC_incremental && !GC_dont_gc && RADICAL_GC_COLLECT_BEFORE_EXPAND()) {
++        GC_gcollect_inner();
++        RESTORE_CANCEL(cancel_state);
++        return(TRUE);
++      }
++#   endif
++
+     blocks_to_get = (GC_heapsize - GC_heapsize_at_forced_unmap)
+                         / (HBLKSIZE * GC_free_space_divisor)
+                     + needed_blocks;
++#   ifdef RADICAL_GC_EXPAND_LITTLE
++      /* The share of the heap taken on top is never given back: with     */
++      /* little memory left, 256 KiB instead.                             */
++      if (GC_incremental && RADICAL_GC_EXPAND_LITTLE()
++          && blocks_to_get > needed_blocks + divHBLKSZ((word)256 << 10))
++        blocks_to_get = needed_blocks + divHBLKSZ((word)256 << 10);
++#   endif
+     if (blocks_to_get > MAXHINCR) {
+       word slop;
+ 
+@@ -1729,6 +1747,14 @@ GC_INNER GC_bool GC_collect_or_expand(word needed_blocks,
+         /* Don't increment GC_fail_count here (and no warning).     */
+         GC_gcollect_inner();
+         GC_ASSERT(GC_bytes_allocd == 0);
++#   ifdef RADICAL_GC_COLLECT_BEFORE_EXPAND
++      } else if (GC_bytes_allocd > 0 && !GC_dont_gc) {
++        /* No memory left to grow into: whatever became garbage since   */
++        /* the last collection may be enough. Once, as it leaves        */
++        /* GC_bytes_allocd at 0.                                        */
++        WARN("Out of Memory!  Collecting before giving up\n", 0);
++        GC_gcollect_inner();
++#   endif
+       } else if (GC_fail_count++ < GC_max_retries) {
+         WARN("Out of Memory!  Trying to continue...\n", 0);
+         GC_gcollect_inner();
+diff --git a/third_party/bdwgc-upstream/malloc.c b/third_party/bdwgc-upstream/malloc.c
+index 6abf654..c705bef 100644
+--- a/third_party/bdwgc-upstream/malloc.c
++++ b/third_party/bdwgc-upstream/malloc.c
+@@ -62,9 +62,24 @@ GC_INNER ptr_t GC_alloc_large(size_t lb, int k, unsigned flags)
+             GC_merge_unmapped();
+             h = GC_allochblk(lb, k, flags);
+         }
++#   endif
++#   ifdef RADICAL_GC_EXPAND_LITTLE
++      /* A false pointer to one page of a block only risks keeping a dead  */
++      /* object for a while; a heap that never shrinks, growing past every */
++      /* such block, runs out of memory.                                   */
++#     define RADICAL_ALLOC_BLACK_LISTED() \
++        if (0 == h && RADICAL_GC_EXPAND_LITTLE()) { \
++          GC_accept_black_listed = TRUE; \
++          h = GC_allochblk(lb, k, flags); \
++          GC_accept_black_listed = FALSE; \
++        }
++      RADICAL_ALLOC_BLACK_LISTED();
++#   else
++#     define RADICAL_ALLOC_BLACK_LISTED() (void)0
+ #   endif
+     while (0 == h && GC_collect_or_expand(n_blocks, flags != 0, retry)) {
+         h = GC_allochblk(lb, k, flags);
++        RADICAL_ALLOC_BLACK_LISTED();
+         retry = TRUE;
+     }
+     if (h == 0) {
 diff --git a/third_party/bdwgc-upstream/mark.c b/third_party/bdwgc-upstream/mark.c
 index 50e6cfd..56693d6 100644
 --- a/third_party/bdwgc-upstream/mark.c

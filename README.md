@@ -9,9 +9,12 @@ contains code and data from the game: don't share it.
 
 ## State
 
-The tutorial and the first two levels can be played on a real Vita, mostly at 23-35 fps. Not finished:
+The tutorial and the first levels can be played on a real Vita, mostly at 30-55 fps, with drops when many enemies are on
+screen. The longest test so far, 17 minutes with several level changes, a boss, the shop and a death, ended without a
+crash. Not finished:
 
-- a crash when the game saves as the third level loads (a fix is being tested)
+- free memory runs very low after several levels, so a crash is still possible
+- long loads (15-35 seconds for a level, close to a minute to start the game)
 - no audio and no videos
 - effects made with VFX Graph (dash trail, hits) aren't drawn
 - some colours and fog are wrong; the button icons are Xbox ones
@@ -34,7 +37,8 @@ The scripts are written for my Linux PC and there is no one-command build yet. T
 2. Radical in `work/radical` at `35b2959531c6586f2c40ed923a80c788d25abfd6` with `patches/radical.patch`, and dn2cpp in
    `work/radical/work/dn2cpp` at `6d496ed1aa6ce8a9c45d1015542b2c974cd1ca2c` with `patches/dn2cpp-full.patch`.
 3. `tools/build.sh` and `tools/build_game.sh` for the PC build, `tools/prova_taglio.py` and `tools/build_vita.sh` for the
-   Vita package, `tools/prepara_scheda.sh` for the data that goes in `ux0:`.
+   Vita package, `tools/prepara_scheda.sh` for the data that goes in `ux0:`. The Python tools run in a virtual
+   environment in `work/venv` with numpy, Pillow, UnityPy and lz4.
 
 Each script says what it does at the top.
 

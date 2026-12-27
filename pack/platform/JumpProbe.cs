@@ -1,17 +1,19 @@
 // Jumping after a talk. The game turns it off when the player enters the zone of an NPC with a speech bubble, where the
 // button turns the bubble's pages, and turns it on again as the player leaves only if the talk is going on just then:
-// otherwise it stays off until the next level. Here it comes back once no bubble is open. Also writes to the log why a
-// press of the button gave no jump.
+// otherwise it stays off until the next level. Here it comes back once no bubble is open, or once the player is away from
+// where it went off: the game also goes on taking a bubble for open when its talk starts just as the player walks off.
+// Also writes to the log why a press of the button gave no jump.
 using UnityEngine;
 
 public class JumpProbe : MonoBehaviour
 {
     const int JumpAction = 2, JumpInput = 2, JumpHeld = 3;   // Rewired's action, and the game's two inputs made from it
-    const float Wait = 0.3f;
+    const float Wait = 0.3f, Away = 8f;     // Away: from where a talk's zone was entered, in the world's units
 
     UserControllableSimple player;
     ClassicJumpHandler jump;
     float nextSearch, pressed = -1f, offSince = -1f;
+    Vector2 offAt;
     bool jumped;
     string before;
     int left = 200, leftWaiting = 10;     // lines; in the state Wait (a dialogue) no jump is as it should be
@@ -32,13 +34,17 @@ public class JumpProbe : MonoBehaviour
             }
             return;
         }
-        if (jump.CanJump || InBubble()) offSince = -1f;
-        else if (offSince < 0f) offSince = now;
-        else if (now - offSince > 0.5f)
+        if (jump.CanJump) offSince = -1f;
+        else if (offSince < 0f)
         {
+            offSince = now;
+            offAt = player.transform.position;
+        }
+        else if (now - offSince > 0.5f && (!InBubble() || ((Vector2)player.transform.position - offAt).sqrMagnitude > Away * Away))
+        {
+            Debug.LogWarning("JumpProbe: jumping was still off with no speech bubble near; on again. " + State());
             jump.CanJump = true;
             offSince = -1f;
-            Debug.LogWarning("JumpProbe: jumping was still off with no speech bubble open; on again. " + State());
         }
         if (left <= 0) return;
         if (pressed >= 0f)
