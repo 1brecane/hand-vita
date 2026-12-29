@@ -5610,6 +5610,30 @@ index 0000000..2653d41
 +};
 +
 +}  // namespace radical::gfx::loading_screen
+diff --git a/runtime/input/input.cpp b/runtime/input/input.cpp
+index 236d4da..8f1edda 100644
+--- a/runtime/input/input.cpp
++++ b/runtime/input/input.cpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
+@@ -681,7 +682,10 @@ void mouse_scroll_delta(float& x, float& y) {
+     y = g_cur.scroll_y;
+ }
+ 
+-bool mouse_present() { return g_mouse_present; }
++bool mouse_present() {
++    static const bool none = std::getenv("RADICAL_NO_MOUSE") != nullptr;  // as on the PS Vita, to try it on a PC
++    return g_mouse_present && !none;
++}
+ 
+ int touch_count() { return int(g_front_touch.latched.size()); }
+ 
 diff --git a/runtime/input/input_headless.cpp b/runtime/input/input_headless.cpp
 index 486fe68..07b28c1 100644
 --- a/runtime/input/input_headless.cpp
@@ -5751,7 +5775,7 @@ index 486fe68..07b28c1 100644
  void platform_script_ended() {}
  
 diff --git a/runtime/input/input_vita.cpp b/runtime/input/input_vita.cpp
-index 9cff4ae..f17e78e 100644
+index 9cff4ae..175654b 100644
 --- a/runtime/input/input_vita.cpp
 +++ b/runtime/input/input_vita.cpp
 @@ -6,6 +6,11 @@
@@ -5760,8 +5784,8 @@ index 9cff4ae..f17e78e 100644
  //
 +// RADICAL_VITA_PAD=xbox, for a game converted from its Windows build, whose input library doesn't know "PS Vita": an
 +// XInput pad as Unity numbers it on Windows (xinput_win32.cpp), "Controller (XBOX One For Windows)". Buttons 0-7 are the
-+// same ones (L and R are LB and RB); the D-pad is axes 5, 6 only; the rear panel's left and right halves are the
-+// triggers (axes 8, 9, and 2 for both).
++// same ones, but for L and R, which are the triggers (axes 8, 9, and 2 for both: what a game uses most in play); the
++// D-pad is axes 5, 6 only; the rear panel's left and right halves are LB and RB (buttons 4, 5).
 +//
  // The front panel is Unity's touch screen (960x544 pixels, origin bottom-left): each contact,
  // by its SceTouchReport id, is a finger in Input.touches. The mouse is simulated from touches as
@@ -5791,15 +5815,17 @@ index 9cff4ae..f17e78e 100644
  void update_touch_contacts(ContactList& prev, const Contact* now, unsigned now_count,
                             void (*report)(int, bool, float, float)) {
      now_count = std::min<unsigned>(now_count, SCE_TOUCH_MAX_REPORT);
-@@ -114,7 +130,7 @@ void start_devices() {
+@@ -114,8 +130,8 @@ void start_devices() {
  }
  
  void platform_init() {
 -    joystick_connect(1, "PS Vita");
+-    mouse_present(true);
 +    joystick_connect(1, pad_name());
-     mouse_present(true);
++    mouse_present(false);  // only simulated from the touches: no game needs to look under it each frame
      set_touch_supported(true);
      if (script_active()) {
+         // Probe rear panel capability read-only (without starting sampling) so hardware without a
 @@ -136,7 +152,7 @@ void platform_init() {
  }
  
@@ -5809,28 +5835,34 @@ index 9cff4ae..f17e78e 100644
      if (!g_ready) start_devices();
      else set_back_touch_supported(g_back_ready);
  }
-@@ -150,7 +166,10 @@ void platform_poll(int) {
+@@ -150,7 +166,17 @@ void platform_poll(int) {
              {SCE_CTRL_LTRIGGER, 4}, {SCE_CTRL_RTRIGGER, 5}, {SCE_CTRL_SELECT, 6}, {SCE_CTRL_START, 7},
              {SCE_CTRL_UP, 8}, {SCE_CTRL_RIGHT, 9}, {SCE_CTRL_DOWN, 10}, {SCE_CTRL_LEFT, 11},
          };
 -        for (auto& b : buttons) joystick_button(1, b.second, (pad.buttons & b.first) != 0);
 +        for (auto& b : buttons) {
 +            if (b.second >= 8 && xbox_pad()) break;  // 8 and 9 are the stick clicks there
++            if ((b.second == 4 || b.second == 5) && xbox_pad()) continue;  // the rear panel's
 +            joystick_button(1, b.second, (pad.buttons & b.first) != 0);
++        }
++        if (xbox_pad()) {
++            const float lt = (pad.buttons & SCE_CTRL_LTRIGGER) != 0, rt = (pad.buttons & SCE_CTRL_RTRIGGER) != 0;
++            joystick_axis(1, 2, lt - rt);
++            joystick_axis(1, 8, lt);
++            joystick_axis(1, 9, rt);
 +        }
          joystick_axis(1, 0, stick(pad.lx));
          joystick_axis(1, 1, stick(pad.ly));
          joystick_axis(1, 3, stick(pad.rx));
-@@ -191,6 +210,13 @@ void platform_poll(int) {
+@@ -191,6 +217,12 @@ void platform_poll(int) {
                      now[i] = {int(r.id), x, y};
                  }
                  update_touch_contacts(g_back_contacts, now, n, back_touch_contact);
 +                if (xbox_pad()) {
-+                    float lt = 0, rt = 0;
-+                    for (unsigned i = 0; i < n; i++) (now[i].x < 0.5f ? lt : rt) = 1;
-+                    joystick_axis(1, 2, lt - rt);
-+                    joystick_axis(1, 8, lt);
-+                    joystick_axis(1, 9, rt);
++                    bool lb = false, rb = false;
++                    for (unsigned i = 0; i < n; i++) (now[i].x < 0.5f ? lb : rb) = true;
++                    joystick_button(1, 4, lb);
++                    joystick_button(1, 5, rb);
 +                }
              }
          }
