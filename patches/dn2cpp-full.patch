@@ -21,7 +21,7 @@ index d6fc8ff..956e002 100644
              # No GC_THREADS — the wasm build is single-threaded; upstream's
              # EMSCRIPTEN arm #errors under it, the Unity fork's does not, but
 diff --git a/runtime/core/dn2cpp_casts.cpp b/runtime/core/dn2cpp_casts.cpp
-index 06a7af7..61134fd 100644
+index 06a7af7..8aeb5a4 100644
 --- a/runtime/core/dn2cpp_casts.cpp
 +++ b/runtime/core/dn2cpp_casts.cpp
 @@ -1025,7 +1025,38 @@ const void** dn2cpp_try_resolve_interface(const Dn2CppTypeInfo* t, const Dn2CppT
@@ -63,6 +63,47 @@ index 06a7af7..61134fd 100644
  {
      // The fast path is spelled out here rather than reached through
      // dn2cpp_try_resolve_interface: this is the per-call-site dispatch entry
+@@ -1893,6 +1924,40 @@ Dn2CppObject* dn2cpp_delegate_remove(Dn2CppObject* source, Dn2CppObject* value)
+     return source;
+ }
+ 
++// Delegate.Remove for a list only one variable holds: the entry goes out of the chain itself, where Remove copies every
++// entry after it (a thousand listeners taken off one by one, the oldest first, are half a million copies). A call of the
++// list under way has been through the whole chain before its first entry runs, so it still calls them all.
++extern "C" Dn2CppObject* dn2cpp_delegate_remove_in_place(Dn2CppObject* source, Dn2CppObject* value)  // dn2cpp_radical.cpp
++{
++    if (source == nullptr || value == nullptr)
++        return source;
++    dn2cpp_delegate_require_same_type(source, value);
++    const auto* run = reinterpret_cast<const Dn2CppDelegate*>(value);
++    if (run->prev != nullptr)
++        return dn2cpp_delegate_remove(source, value);
++    auto* tail = reinterpret_cast<Dn2CppDelegate*>(source);
++    Dn2CppDelegate* after = nullptr;
++    for (Dn2CppDelegate* n = tail; n != nullptr; after = n, n = reinterpret_cast<Dn2CppDelegate*>(n->prev))
++    {
++        if (!dn2cpp_delegate_entry_equal(n, run))
++            continue;
++        if (after == nullptr)
++            return n->prev;
++        // A node without an entry of its own is a delegate somebody else may hold: not one Combine made for this list.
++        if (after->entry == nullptr)
++            return dn2cpp_delegate_remove(source, value);
++        for (Dn2CppDelegate* k = tail;; k = reinterpret_cast<Dn2CppDelegate*>(k->prev))
++        {
++            k->invocationCache.store(nullptr, std::memory_order_release);
++            if (k == after)
++                break;
++        }
++        dn2cpp_gc_store_ref(&after->prev, n->prev);
++        return tail->prev != nullptr ? source : dn2cpp_delegate_entry(tail);
++    }
++    return source;
++}
++
+ // The protected override treats another delegate type as a non-matching entry.
+ // Public Delegate.Remove performs a separate type check and must still throw.
+ Dn2CppObject* dn2cpp_delegate_remove_impl(Dn2CppObject* source, Dn2CppObject* value)
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
 index a5f30a7..463ac34 100644
 --- a/runtime/core/dn2cpp_core.h
@@ -1738,7 +1779,7 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 18c82fd..5750c75 100644
+index 18c82fd..1654619 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 @@ -15,6 +15,7 @@
@@ -2190,8 +2231,38 @@ index 18c82fd..5750c75 100644
      char16_t local[128];
      std::vector<char16_t> spill;
      int32_t bytes = static_cast<int32_t>(std::strlen(candidate));
-@@ -11812,6 +12074,9 @@ Dn2CppString* dn2cpp_type_assembly_qualified_name(Dn2CppType* t)
-     return dn2cpp_string_concat3(full, comma, asmName);
+@@ -11802,16 +12064,37 @@ const char* dn2cpp_assembly_neutral_resources_culture(const char* asmName,
+     return (e != nullptr) ? e->neutralResourcesCulture : nullptr;
+ }
+ 
++// The last names asked for: a game that looks its saved objects up by this name asks for the same few thousands of
++// times, and each making is five strings and a type's metadata unpacked.
++static constexpr size_t kQualifiedNames = 64;
++static const Dn2CppTypeInfo* s_qualified_name_types[kQualifiedNames];
++DN2CPP_GC_STATIC_ROOT static Dn2CppString* s_qualified_names[kQualifiedNames] = {};
++static std::mutex s_qualified_names_mutex;
++
+ Dn2CppString* dn2cpp_type_assembly_qualified_name(Dn2CppType* t)
+ {
+-    Dn2CppString* full = dn2cpp_type_fullname(dn2cpp_type_require(t));
++    const Dn2CppTypeInfo* ti = dn2cpp_type_require(t);
++    const size_t slot = (reinterpret_cast<uintptr_t>(ti) >> 4) * 2654435761u / 64 % kQualifiedNames;
++    {
++        std::lock_guard<std::mutex> lock(s_qualified_names_mutex);
++        if (s_qualified_name_types[slot] == ti)
++            return s_qualified_names[slot];
++    }
++    Dn2CppString* full = dn2cpp_type_fullname(ti);
+     if (full == nullptr)
+         return nullptr;
+     Dn2CppString* comma = dn2cpp_string_from_utf8(", ", 2);
+     Dn2CppString* asmName = dn2cpp_assembly_display_name(dn2cpp_type_assembly_name(t));
+-    return dn2cpp_string_concat3(full, comma, asmName);
++    Dn2CppString* name = dn2cpp_string_concat3(full, comma, asmName);
++    std::lock_guard<std::mutex> lock(s_qualified_names_mutex);
++    dn2cpp_gc_store_ref(&s_qualified_names[slot], name);
++    s_qualified_name_types[slot] = ti;
++    return name;
  }
  
 +static const Dn2CppTypeInfo* dn2cpp_type_registry_find_owned(const char* name, size_t len, int32_t ignoreCase,
@@ -2200,7 +2271,7 @@ index 18c82fd..5750c75 100644
  // Assembly.GetType(name[, throwOnError[, ignoreCase]]): the type-name registry
  // restricted to the receiver assembly's own rows. An assembly suffix starts at
  // a comma outside generic arguments and array ranks; ignoreCase folds ASCII case
-@@ -11833,14 +12098,12 @@ Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
+@@ -11833,14 +12116,12 @@ Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
          auto owned = [asmName](const Dn2CppTypeInfo* ti) {
              return std::strcmp(dn2cpp_ti_assembly_name(ti), asmName) == 0;
          };
@@ -2220,7 +2291,7 @@ index 18c82fd..5750c75 100644
                  return dn2cpp_get_type_from_handle(dn2cpp_validate_type_load(e->type));
          // A closed generic spelled the way FullName spells it matches no registry
          // name; unqualified definitions and arguments stay in the receiver assembly.
-@@ -12068,15 +12331,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
+@@ -12068,15 +12349,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
      if (row.constructorArguments == nullptr)
          dn2cpp_throw_platform_not_supported("CustomAttributeData.ConstructorArguments: argument type metadata is unavailable");
      auto* arguments = row.constructorArguments();
@@ -2240,7 +2311,7 @@ index 18c82fd..5750c75 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -13468,8 +13730,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -13468,8 +13748,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind != 0)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -2250,7 +2321,7 @@ index 18c82fd..5750c75 100644
  }
  
  void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
-@@ -13536,8 +13798,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
+@@ -13536,8 +13816,8 @@ void dn2cpp_array_store_boxed(Dn2CppObject* v, const Dn2CppTypeInfo* elem,
      // Any other value type (struct / IntPtr / decimal / …): exact type, bitwise.
      if (v->type != elem)
          dn2cpp_throw_array_store_mismatch();
@@ -2260,7 +2331,7 @@ index 18c82fd..5750c75 100644
  }
  
  // Box the element of `elem` stored at `src` (`elemSize` bytes) — the
-@@ -13780,7 +14042,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13780,7 +14060,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -2270,7 +2341,7 @@ index 18c82fd..5750c75 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13878,8 +14141,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13878,8 +14159,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              Dn2CppObject* b = dn2cpp_array_box_element(
                  se, sp + static_cast<size_t>(k) * s.stride, static_cast<int32_t>(s.stride), false);
              char* slot = dp + static_cast<size_t>(k) * d.stride;
@@ -2280,7 +2351,7 @@ index 18c82fd..5750c75 100644
          }
          return;
      }
-@@ -13910,6 +14173,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13910,6 +14191,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -2288,7 +2359,7 @@ index 18c82fd..5750c75 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13922,7 +14186,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13922,7 +14204,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  std::memcpy(slot, v + 1, d.stride);
              }

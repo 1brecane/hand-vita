@@ -10,6 +10,18 @@ index 41ac5f0..681871c 100644
    radical_add_test(data_pack_check SOURCES tests/core/data_pack_check_test.cpp runtime/core/data_pack_check.cpp)
    radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
    radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
+diff --git a/docs/engine-switches.md b/docs/engine-switches.md
+index caeec64..7382010 100644
+--- a/docs/engine-switches.md
++++ b/docs/engine-switches.md
+@@ -68,6 +68,7 @@ Use `16` for finer highlights or `24` to reduce CPU work. Both can soften narrow
+ | `RADICAL_PARTICLE_FRUSTUM_CULL` | once (test hook) | Stops culling individual off-screen particles against the active camera's frustum in `append_quads_impl` before sorting and vertex generation. Also turned off when `RADICAL_FRUSTUM_CULL=0`. | `runtime/particles/render.cpp` (`particle_frustum_cull_enabled`) |
+ | `RADICAL_SCENE_PREWARM` | each call | Scene loads (and the first-use preload) stop uploading the textures that renderers reference ahead of time (`prewarm_objects_textures`, `prewarm_scene_textures`). Textures then upload on their first draw. | `runtime/render/scene_prewarm.cpp` (`prewarm_enabled`) |
+ | `RADICAL_CDRAM_LRU_EVICT` | each call | Disables the cold-LRU CDRAM eviction fallback (`reclaim_cold_textures`) under device-memory pressure while keeping never-drawn prewarm reclaim and temporary RT pool reclaim intact. Drawn idle reloadable textures then stay resident in CDRAM and new allocations spill to slower memory (LPDDR on Vita). | `runtime/render/scene_prewarm.cpp` (`cold_lru_evict_enabled`) |
++| `RADICAL_IO_READ_AHEAD` | once | PS Vita: a read that follows the last one of its file reads only what was asked, not the next 128 KiB. | `runtime/serialize/io_vita.cpp` |
+ | `RADICAL_TEXTURE_SUBST_REUSE_HEADER` | on open | Defaults to off. Set to `1` to reuse validated headers for non-readable textures when the data requires the open pack. Upload still checks the stored bytes according to `RADICAL_TEXTURE_SUBST_VERIFY`. The run summary counts validations and skipped header reads. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
+ | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 verification when loading from a texture substitution pack (`open_for_data`). Default is off for bound packs (staged data carrying `radical-textures.required`, whose manifest SHA-256 and container sizes are verified at open) and on for unbound packs. Set to `1` to force per-texture stored-byte SHA-256 checks on bound packs, or `0` to skip them on unbound packs. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
+ | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader discovery and warm-up during scene loading. The renderer stops preallocating post-effect render textures and releases temporary targets after more than 15 idle frames (`trim_temporary_pool`). On Vita it also disables lazy shader program layout. | `runtime/render/shader.cpp` (`shader_prewarm_postfx_enabled`) |
 diff --git a/docs/run-harness.md b/docs/run-harness.md
 index eefd0bf..2313fe1 100644
 --- a/docs/run-harness.md
@@ -4500,6 +4512,26 @@ index ad8ab60..cd9787a 100644
  }  // namespace radical
  
  namespace radical {
+diff --git a/runtime/bindings/radical.cpp b/runtime/bindings/radical.cpp
+index f801750..71dfc98 100644
+--- a/runtime/bindings/radical.cpp
++++ b/runtime/bindings/radical.cpp
+@@ -33,6 +33,15 @@ RADICAL_ICALL("Radical.Runtime::Target()", Il2CppString*, radical_runtime_target
+     return il2cpp::il2cpp_string_new(platform::target());
+ }
+ 
++// static extern Delegate Radical.Delegates.RemoveInPlace(Delegate list, Delegate entry)
++//
++// Delegate.Remove without the copies, for a list of listeners that one field alone holds (dn2cpp_casts.cpp,
++// dn2cpp_delegate_remove_in_place). The caller stores the result back.
++RADICAL_ICALL("Radical.Delegates::RemoveInPlace(System.Delegate,System.Delegate)", Il2CppObject*,
++              radical_delegates_remove_in_place, (Il2CppObject* list, Il2CppObject* entry)) {
++    return il2cpp::il2cpp_delegate_remove_in_place(list, entry);
++}
++
+ // static extern bool Radical.Trophy.Unlock(int trophyId)
+ //
+ // Requests unlocking a native platform trophy (0..127). Thread-safe and deduplicated; returns
 diff --git a/runtime/bindings/resources.cpp b/runtime/bindings/resources.cpp
 index dfd238e..45b905a 100644
 --- a/runtime/bindings/resources.cpp
@@ -5171,7 +5203,7 @@ index a4909f7..e07ba27 100644
  #else
      std::fwrite(bytes, 1, byteCount, stream == DN2CPP_PAL_CONSOLE_ERR ? stderr : stdout);
 diff --git a/runtime/dn2cpp/dn2cpp_radical.cpp b/runtime/dn2cpp/dn2cpp_radical.cpp
-index b51fe73..8a12c18 100644
+index b51fe73..f218a4a 100644
 --- a/runtime/dn2cpp/dn2cpp_radical.cpp
 +++ b/runtime/dn2cpp/dn2cpp_radical.cpp
 @@ -13,6 +13,7 @@
@@ -5389,6 +5421,34 @@ index b51fe73..8a12c18 100644
  RADICAL_DN2CPP_EXPORT void* il2cpp_gc_alloc_fixed(size_t size) {
      if (size == 0) size = 1;
  #ifdef DN2CPP_USE_BOEHM_GC
+@@ -2160,6 +2326,12 @@ RADICAL_DN2CPP_EXPORT void il2cpp_thread_detach(Il2CppThread* thread) {
+     }
+ }
+ 
++Dn2CppObject* dn2cpp_delegate_remove_in_place(Dn2CppObject* source, Dn2CppObject* value);  // core/dn2cpp_casts.cpp
++RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_delegate_remove_in_place(Il2CppObject* list, Il2CppObject* entry) {
++    return reinterpret_cast<Il2CppObject*>(dn2cpp_delegate_remove_in_place(reinterpret_cast<Dn2CppObject*>(list),
++                                                                           reinterpret_cast<Dn2CppObject*>(entry)));
++}
++
+ RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_incremental() {
+ #ifdef DN2CPP_USE_BOEHM_GC
+     return GC_is_incremental_mode() != 0;
+@@ -2168,8 +2340,14 @@ RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_incremental() {
+ #endif
+ }
+ 
++#if defined(DN2CPP_USE_BOEHM_GC) && defined(__vita__)
++extern "C" void radical_gc_note_step(void);  // dn2cpp_vita_gc.c
++#endif
+ RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
+ #ifdef DN2CPP_USE_BOEHM_GC
++#ifdef __vita__
++    radical_gc_note_step();
++#endif
+     // One call marks a little, or runs a whole stop of the world (a collection's start or end): it can take longer
+     // than the frame slice that called it. A call that finished a collection hands its finalizable objects on now.
+     const int in_progress = GC_collect_a_little();
 diff --git a/runtime/dn2cpp/dn2cpp_vita.cmake b/runtime/dn2cpp/dn2cpp_vita.cmake
 index 744ab1d..818eaa7 100644
 --- a/runtime/dn2cpp/dn2cpp_vita.cmake
@@ -5404,7 +5464,7 @@ index 744ab1d..818eaa7 100644
  separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
  set(RADICAL_DN2CPP_COMMON_FLAGS
 diff --git a/runtime/dn2cpp/dn2cpp_vita_gc.c b/runtime/dn2cpp/dn2cpp_vita_gc.c
-index 3d9ed21..95bcdb3 100644
+index 3d9ed21..1bfb304 100644
 --- a/runtime/dn2cpp/dn2cpp_vita_gc.c
 +++ b/runtime/dn2cpp/dn2cpp_vita_gc.c
 @@ -22,6 +22,12 @@
@@ -5420,7 +5480,7 @@ index 3d9ed21..95bcdb3 100644
  #include "extra/gc.c"
  
  /* Upstream bdwgc 8.2.8 does not carry Unity's GC_on_mark_stack_empty profiler hook;
-@@ -30,4 +36,24 @@ typedef struct GC_ms_entry* (*GC_mark_stack_empty_proc)(struct GC_ms_entry*, str
+@@ -30,4 +36,63 @@ typedef struct GC_ms_entry* (*GC_mark_stack_empty_proc)(struct GC_ms_entry*, str
  static GC_mark_stack_empty_proc GC_on_mark_stack_empty = 0;
  
  #include "vita_platform.inc"
@@ -5433,10 +5493,49 @@ index 3d9ed21..95bcdb3 100644
 +    return sceKernelGetFreeMemorySize(&fm) == 0 && (int)fm.size_user < (mib << 20);
 +}
 +
-+/* Under 48 MiB of main memory free, and 2 MiB or more allocated since the last collection. */
++/* When the last step of an incremental collection was asked for, one a frame in play (dn2cpp_radical.cpp). */
++static unsigned long long radical_gc_step_at;
++void radical_gc_note_step(void)
++{
++    radical_gc_step_at = sceKernelGetProcessTimeWide();
++}
++
++/* Under 48 MiB of main memory free, collect before growing, if enough was allocated since the last collection for it to
++ * be worth its time (0.7 s and more with a level's objects). A load mostly makes what stays: after a collection that
++ * gave back less than half of what was allocated before it, the next one waits for twice as much, up to 8 MiB (4 with
++ * little memory left); after a good one, for half as much, down to 2. */
 +static int radical_gc_collect_first(void)
 +{
-+    return GC_bytes_allocd >= ((word)2 << 20) && radical_gc_free_below(48);
++    /* In play a collection goes in steps, a few ms a frame. Collecting here instead stops the game for a second: the
++     * heap grows a little until the steps are done, as long as there is memory for it. */
++    if (radical_gc_step_at != 0 && sceKernelGetProcessTimeWide() - radical_gc_step_at < 250000 && !radical_gc_free_below(3))
++        return 0;
++    static word wait = (word)2 << 20, seen_gc, live, allocated;
++    word limit;
++    if (GC_gc_no != seen_gc) {
++        /* What the last mark found in use. */
++        const word now = GC_composite_in_use + GC_atomic_in_use;
++        if (allocated != 0) {
++            const word made = live + allocated;
++            const word freed = made > now ? made - now : 0;
++            if (freed < allocated / 2)
++                wait *= 2;
++            else if (wait > ((word)2 << 20))
++                wait /= 2;
++        }
++        live = now;
++        allocated = 0;
++        seen_gc = GC_gc_no;
++    }
++    if (GC_bytes_allocd < ((word)2 << 20) || !radical_gc_free_below(48))
++        return 0;
++    limit = radical_gc_free_below(16) ? (word)4 << 20 : (word)8 << 20;
++    if (wait > limit)
++        wait = limit;
++    if (GC_bytes_allocd < wait)
++        return 0;
++    allocated = GC_bytes_allocd;
++    return 1;
 +}
 +
 +/* Entering a level takes some 60 MiB: the heap grows by the least it can from before that. */
@@ -7355,7 +7454,7 @@ index 41f7dc0..e165afe 100644
  
  // ---- The trace -------------------------------------------------------------------------------------------------
 diff --git a/runtime/player/player.cpp b/runtime/player/player.cpp
-index 5db5eb2..708a2cf 100644
+index 5db5eb2..8789e7d 100644
 --- a/runtime/player/player.cpp
 +++ b/runtime/player/player.cpp
 @@ -50,6 +50,7 @@
@@ -7446,7 +7545,7 @@ index 5db5eb2..708a2cf 100644
      if (g_unloading_unused) return stats;
 +    // A game may ask again and again in one scene change (Have a Nice Death: four or five times, 1.7 s each on the
 +    // Vita, the later ones finding nothing). Assets fall out of use when something is destroyed: with next to nothing
-+    // gone since the last pass, moments ago, another finds no more, however much was loaded in between (there, 0 to 2
++    // gone since the last pass (a fiftieth of the objects), moments ago, another finds no more, however much was loaded in between (there, 0 to 2
 +    // assets of 70,000 after a level's 25,000 new objects). RADICAL_UNLOAD_REPEATS=1 runs them all.
 +    static const bool repeats = env_switch("RADICAL_UNLOAD_REPEATS", false);
 +    static uint64_t last_epoch = 0;
@@ -7455,7 +7554,7 @@ index 5db5eb2..708a2cf 100644
 +    if (!repeats && platform::now() - last_end < 30.0) {
 +        const uint64_t gone = object_retire_epoch() - last_epoch;
 +        const size_t now = live_object_count(), made = now > last_objects ? now - last_objects : 0;
-+        if (gone < 200) {
++        if (gone < std::max<uint64_t>(200, last_objects / 50)) {
 +            RLOG("assets", "UnloadUnusedAssets(%s): skipped, %llu objects gone and %zu more since the last one",
 +                 where ? where : "script", static_cast<unsigned long long>(gone), made);
 +            return stats;
@@ -7471,7 +7570,61 @@ index 5db5eb2..708a2cf 100644
      g_unloading_unused = true;
      struct Guard {
          ~Guard() { g_unloading_unused = false; }
-@@ -5390,6 +5454,35 @@ int run(const Options& options) {
+@@ -4363,6 +4427,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+         t_stage = now;
+     };
+ 
++    constexpr uint16_t kDontUnloadUnusedAsset = 32u;  // UnityEngine.HideFlags.DontUnloadUnusedAsset
++    // The snapshot's objects by their registry slot (each registered object has its own, core/object.cpp), and a mark
++    // per slot: a lookup is an index, not a hash, for the hundred thousand objects and references a scene change
++    // visits. An object outside the snapshot (made since, or not registered) isn't at its slot here, so it is never
++    // marked or unloaded, as before. RADICAL_UNLOAD_SLOT_MARKS=0 uses hash sets instead, for A/B runs.
++    // The working memory is kept small, as this is what gives memory back when there is none: `all` is freed once the
++    // objects are classified, and the lists grow as needed.
+     // Snapshot all live objects once and classify into unconditional roots vs unload candidates.
+     std::vector<Object*> all;
+     {
+@@ -4371,12 +4442,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+         for (Object* o : snap)
+             if (!o->destroying && !o->destroyed) all.push_back(o);
+     }
+-
+-    constexpr uint16_t kDontUnloadUnusedAsset = 32u;  // UnityEngine.HideFlags.DontUnloadUnusedAsset
+-    // The snapshot's objects by their registry slot (each registered object has its own, core/object.cpp), and a mark
+-    // per slot: a lookup is an index, not a hash, for the hundred thousand objects and references a scene change
+-    // visits. An object outside the snapshot (made since, or not registered) isn't at its slot here, so it is never
+-    // marked or unloaded, as before. RADICAL_UNLOAD_SLOT_MARKS=0 uses hash sets instead, for A/B runs.
++    const size_t objects_seen = all.size();
+     static const bool slot_marks = env_switch("RADICAL_UNLOAD_SLOT_MARKS", true);
+     uint32_t slot_end = 0;
+     std::vector<Object*> by_slot;
+@@ -4399,8 +4465,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+ 
+     std::vector<Object*> candidates;
+     std::vector<Object*> work;
+-    candidates.reserve(all.size());
+-    work.reserve(all.size());
+ 
+     auto mark_alive = [&](Object* target) {
+         if (!target || target->destroying || target->destroyed) return;
+@@ -4470,6 +4534,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+         }
+     }
+ 
++    std::vector<Object*>().swap(all);
+     if (candidates.empty()) {
+         gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
+         return stats;
+@@ -4675,7 +4740,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+          "%zu prefab, %zu other), kept %zu in %.2f ms%s (%zu objects; classify %.1f, mark %.1f, gc %.1f, retire %.1f ms)",
+          where ? where : "script", stats.unloaded, stats.textures, stats.sprites, stats.materials, stats.meshes,
+          stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
+-         stats.gc_probed ? " [gc]" : "", all.size(), t_classify, t_mark, t_probe, t_retire);
++         stats.gc_probed ? " [gc]" : "", objects_seen, t_classify, t_mark, t_probe, t_retire);
+     return stats;
+ }
+ 
+@@ -5390,6 +5455,35 @@ int run(const Options& options) {
              player_loop::run_to(player_loop::Native::FinishFrameRendering);
              render_cameras(where);
          }
@@ -7507,7 +7660,7 @@ index 5db5eb2..708a2cf 100644
          player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
          {
              static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
-@@ -5464,6 +5557,7 @@ int run(const Options& options) {
+@@ -5464,6 +5558,7 @@ int run(const Options& options) {
  #ifdef RADICAL_PHYSICS3D
      physics3d::shutdown();
  #endif
@@ -9638,7 +9791,7 @@ index 89180c0..2f9359d 100644
      // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE / RADICAL_GC_SLICE_MS overrides it, so
      // runtime changes to GarbageCollector.incrementalTimeSliceNanoseconds take effect.
 diff --git a/runtime/scripting/il2cpp_api.h b/runtime/scripting/il2cpp_api.h
-index c65519c..b09779d 100644
+index c65519c..5a92df4 100644
 --- a/runtime/scripting/il2cpp_api.h
 +++ b/runtime/scripting/il2cpp_api.h
 @@ -160,6 +160,7 @@ enum Il2CppTypeEnum : int {
@@ -9649,7 +9802,16 @@ index c65519c..b09779d 100644
      /* runtime/scripting/managed: the table that keeps wrappers alive */                            \
      X(void*, il2cpp_gc_alloc_fixed, (size_t size), true)                                             \
      /* runtime/player/probe_wrappers: collections and attached threads */                           \
-@@ -180,6 +181,7 @@ enum Il2CppTypeEnum : int {
+@@ -171,6 +172,8 @@ enum Il2CppTypeEnum : int {
+     /* runtime/scripting/gc: the incremental GC's slice at a frame's end */                         \
+     X(bool, il2cpp_gc_is_incremental, (), false)                                                     \
+     X(int32_t, il2cpp_gc_collect_a_little, (), false)                                                \
++    /* runtime/bindings/radical: dn2cpp's own */                                                    \
++    X(Il2CppObject*, il2cpp_delegate_remove_in_place, (Il2CppObject * list, Il2CppObject * entry), false) \
+     X(int64_t, il2cpp_gc_get_max_time_slice_ns, (), false)                                           \
+     X(bool, il2cpp_gc_is_disabled, (), false)                                                        \
+     /* runtime/assets: managed field deserialization, Resources */                                   \
+@@ -180,6 +183,7 @@ enum Il2CppTypeEnum : int {
      X(bool, il2cpp_class_is_abstract, (const Il2CppClass* klass), true)                              \
      X(Il2CppClass*, il2cpp_array_class_get, (Il2CppClass* element_class, uint32_t rank), true)       \
      X(Il2CppString*, il2cpp_string_new_len, (const char* str, uint32_t length), true)                \
@@ -9657,7 +9819,7 @@ index c65519c..b09779d 100644
      /* optional backend hook (dn2cpp): the attributes of one type a class declares, constructing  */ \
      /* only those; null when the lookup failed (runtime/scripting/managed, for RequireComponent)    */ \
      X(Il2CppArray*, radical_custom_attrs_of_type, (Il2CppClass* klass, Il2CppClass* attr_class), false) \
-@@ -188,11 +190,14 @@ enum Il2CppTypeEnum : int {
+@@ -188,11 +192,14 @@ enum Il2CppTypeEnum : int {
      X(bool, radical_method_invokable, (const MethodInfo* method), false)                             \
      /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
      X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)                                     \
@@ -10446,6 +10608,124 @@ index d0516f3..bc32e88 100644
  // For the dump tool: names of the classes above, by class id; nullptr if not bound.
  const char* bound_class_name(int32_t class_id);
  
+diff --git a/runtime/serialize/io_vita.cpp b/runtime/serialize/io_vita.cpp
+index cc2fe0a..f1199dc 100644
+--- a/runtime/serialize/io_vita.cpp
++++ b/runtime/serialize/io_vita.cpp
+@@ -9,7 +9,12 @@
+ #include <psp2/io/fcntl.h>
+ #include <psp2/io/stat.h>
+ 
++#include <cstring>
++#include <mutex>
++
++#include "core/env_switch.h"
+ #include "core/log.h"
++#include "core/mutex.h"
+ #include "core/profile.h"
+ #include "serialize/io.h"
+ #include "serialize/pooled_fs.h"
+@@ -26,21 +31,96 @@ constexpr size_t kBudget = 56;
+ constexpr int kNotFound = int(0x80010002);  // SCE_ERROR_ERRNO_ENOENT
+ constexpr int kTooMany = int(0x80010018);   // SCE_ERROR_ERRNO_EMFILE
+ 
++// A read costs some 5 ms before its first byte, whatever its size, and half of a load's reads begin where the file's
++// previous one ended (a bundle's blocks, a file read through a small buffer). Those take the next 128 KiB at once, and
++// the ones after are copied from there. RADICAL_IO_READ_AHEAD=0 turns it off.
++class ReadAhead {
++public:
++    int64_t read(int fd, void* dst, size_t len, uint64_t offset) {
++        static const bool on = env_switch("RADICAL_IO_READ_AHEAD", true);
++        if (!on) return direct(fd, dst, len, offset);
++        // Another thread's read is under way: this one doesn't wait for it.
++        std::unique_lock<platform::Mutex> lk(mutex_, std::try_to_lock);
++        if (!lk.owns_lock()) return direct(fd, dst, len, offset);
++        const bool follows = note(fd, offset, offset + len);
++        if (fd == fd_ && offset >= at_ && offset + len <= at_ + size_) {
++            std::memcpy(dst, bytes_ + (offset - at_), len);
++            return int64_t(len);
++        }
++        if (!follows || len >= kBytes) {
++            lk.unlock();
++            return direct(fd, dst, len, offset);
++        }
++        fd_ = -1;
++        const int64_t n = direct(fd, bytes_, kBytes, offset);
++        if (n < int64_t(len)) return direct(fd, dst, len, offset);
++        fd_ = fd;
++        at_ = offset;
++        size_ = size_t(n);
++        std::memcpy(dst, bytes_, len);
++        return int64_t(len);
++    }
++    // Before `fd` is closed: its number may come back as another file's.
++    void forget(int fd) {
++        std::lock_guard<platform::Mutex> lk(mutex_);
++        if (fd_ == fd) fd_ = -1;
++        for (Last& l : last_)
++            if (l.fd == fd) l.fd = -1;
++    }
++
++private:
++    static constexpr size_t kBytes = 128u << 10;
++    struct Last {
++        int fd = -1;
++        uint64_t end = 0;
++    };
++    static int64_t direct(int fd, void* dst, size_t len, uint64_t offset) {
++        static profile::Counter* const reads = profile::counter("io: read");
++        profile::Scope timed(profile::enabled() ? reads : nullptr);
++        return sceIoPread(SceUID(fd), dst, SceSize(len), SceOff(offset));
++    }
++    // Whether a read of `fd` from `begin` follows its last one; `end` is the new last one's.
++    bool note(int fd, uint64_t begin, uint64_t end) {
++        for (Last& l : last_) {
++            if (l.fd != fd) continue;
++            const bool follows = l.end == begin;
++            l.end = end;
++            return follows;
++        }
++        last_[next_] = {fd, end};
++        next_ = (next_ + 1) % (sizeof last_ / sizeof last_[0]);
++        return false;
++    }
++
++    platform::Mutex mutex_;
++    int fd_ = -1;  // whose bytes these are
++    uint64_t at_ = 0;
++    size_t size_ = 0;
++    Last last_[8];
++    unsigned next_ = 0;
++    alignas(64) uint8_t bytes_[kBytes];
++};
++ReadAhead& read_ahead() {
++    static ReadAhead& r = *new ReadAhead;
++    return r;
++}
++
+ PooledFileSystem* make_file_system() {
+     const size_t forced = env_count("RADICAL_IO_FD_CAP");
+     const size_t limit = env_count("RADICAL_IO_FD_LIMIT");
+     DescriptorOps ops;
+     ops.open = [](const std::string& path) { return int(sceIoOpen(path.c_str(), SCE_O_RDONLY, 0)); };
+-    ops.close = [](int fd) { sceIoClose(SceUID(fd)); };
++    ops.close = [](int fd) {
++        read_ahead().forget(fd);
++        sceIoClose(SceUID(fd));
++    };
+     ops.size = [](int fd) -> int64_t {
+         SceIoStat st;
+         if (sceIoGetstatByFd(SceUID(fd), &st) < 0 || st.st_size < 0) return -1;
+         return int64_t(st.st_size);
+     };
+     ops.pread = [](int fd, void* dst, size_t len, uint64_t offset) -> int64_t {
+-        static profile::Counter* const reads = profile::counter("io: read");
+-        profile::Scope timed(profile::enabled() ? reads : nullptr);
+-        return sceIoPread(SceUID(fd), dst, SceSize(len), SceOff(offset));
++        return read_ahead().read(fd, dst, len, offset);
+     };
+     ops.not_found = kNotFound;
+     ops.too_many = kTooMany;
 diff --git a/runtime/serialize/prefetch.h b/runtime/serialize/prefetch.h
 index 6d64c37..40aab3c 100644
 --- a/runtime/serialize/prefetch.h

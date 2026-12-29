@@ -24,8 +24,8 @@ static class ListedStubs
                 n++;
             }
         }
-        return n + CoachTries(module, log) + MouseWhenPresent(module, log) + OneLanguage(module, log)
-            + TextScratch(module, log);
+        return n + CoachTries(module, log) + MouseWhenPresent(module, log) + OneLanguage(module, log) + SaveIndex(module, log) + Listeners(module, log)
+            + DelayedActions(module, log) + TextScratch(module, log);
     }
 
     // The tutorial's coach draws a line at random until it finds one he hasn't said, up to 500 times in one frame. Once
@@ -43,6 +43,53 @@ static class ListedStubs
                 n++;
             }
         return n;
+    }
+
+    // Choosing a save takes a thousand quests' listeners off GameRunManager's lists, the oldest first, and each removal
+    // copies what comes after it: 90 MB of garbage and 9 to 14 seconds on the Vita. Only these two private lists hold
+    // their chains, so an entry goes out of them in place (Radical.Delegates, runtime/bindings/radical.cpp).
+    static int Listeners(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition type = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "Magic.Gameplay.GameRunEvents.GameRunManager");
+        if (type == null) return 0;
+        var calls = type.Methods.Where(m => m.HasBody && m.Name.StartsWith("RegisterOnGameRun")).SelectMany(m => m.Body.Instructions)
+            .Where(i => i.Operand is GenericInstanceMethod && ((GenericInstanceMethod)i.Operand).Name == "RegisterDelegate").ToList();
+        if (calls.Count != 2) throw new InvalidOperationException("GameRunManager: " + calls.Count + " RegisterDelegate calls, not 2");
+        TypeReference any = ((GenericInstanceMethod)calls[0].Operand).ElementMethod.Parameters[1].ParameterType;
+        var hooks = new TypeDefinition("Radical", "Delegates", TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed
+            | TypeAttributes.BeforeFieldInit, module.TypeSystem.Object);
+        var remove = new MethodDefinition("RemoveInPlace", MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, any)
+            { ImplAttributes = MethodImplAttributes.InternalCall };
+        remove.Parameters.Add(new ParameterDefinition("list", ParameterAttributes.None, any));
+        remove.Parameters.Add(new ParameterDefinition("entry", ParameterAttributes.None, any));
+        hooks.Methods.Add(remove);
+        module.Types.Add(hooks);
+        foreach (var call in calls)
+        {
+            // static void RadicalRegister(ref X list, Delegate entry, bool on)
+            // { if (on) MagicDelegate.RegisterDelegate<X>(ref list, entry, on); else list = (X)Radical.Delegates.RemoveInPlace(list, entry); }
+            var original = (GenericInstanceMethod)call.Operand;
+            TypeReference x = original.GenericArguments[0];
+            var m = new MethodDefinition("RadicalRegister", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig,
+                module.TypeSystem.Void);
+            m.Parameters.Add(new ParameterDefinition("list", ParameterAttributes.None, new ByReferenceType(x)));
+            m.Parameters.Add(new ParameterDefinition("entry", ParameterAttributes.None, any));
+            m.Parameters.Add(new ParameterDefinition("on", ParameterAttributes.None, module.TypeSystem.Boolean));
+            var il = m.Body.GetILProcessor();
+            var off = il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+            foreach (var i in new[] {
+                il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, off),
+                il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2),
+                il.Create(Mono.Cecil.Cil.OpCodes.Call, original), il.Create(Mono.Cecil.Cil.OpCodes.Ret),
+                off, il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldind_Ref), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1),
+                il.Create(Mono.Cecil.Cil.OpCodes.Call, remove), il.Create(Mono.Cecil.Cil.OpCodes.Castclass, x),
+                il.Create(Mono.Cecil.Cil.OpCodes.Stind_Ref), il.Create(Mono.Cecil.Cil.OpCodes.Ret) })
+                il.Append(i);
+            type.Methods.Add(m);
+            call.Operand = m;
+            log.Add("LISTENERS removed in place in " + x.FullName);
+        }
+        return calls.Count;
     }
 
     // Every text makes itself 13 arrays it needs only while its mesh is made: the stacks of open tags, which GenerateTextMesh,
@@ -138,6 +185,39 @@ static class ListedStubs
         throw new InvalidOperationException("no constant length: " + i);
     }
 
+    // DelayableManager keeps every finished action to use again, with what it held, and looks through all of them each time
+    // one ends: after a level's loading that is 3,700, and the frame that ends as many stops for 0.2 s on the Vita. It keeps
+    // 32 and leaves the rest to the collector.
+    static int DelayedActions(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition type = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "DelayableManager");
+        if (type == null) return 0;
+        TypeDefinition data = type.NestedTypes.First(t => t.Name == "DelayableData");
+        var adds = type.Methods.Where(m => m.HasBody && (m.Name == "EndOfDeleyable" || m.Name == "RemoveDelayable")).SelectMany(m => m.Body.Instructions)
+            .Where(i => i.Operand is MethodReference && ((MethodReference)i.Operand).Name == "Add" && i.Previous.Previous.Operand is FieldReference
+                && ((FieldReference)i.Previous.Previous.Operand).Name == "dataPool").ToList();
+        if (adds.Count != 3) throw new InvalidOperationException("DelayableManager: " + adds.Count + " returns to the pool, not 3");
+        var add = (MethodReference)adds[0].Operand;
+        var count = type.Methods.Where(m => m.HasBody).SelectMany(m => m.Body.Instructions).Select(i => i.Operand as MethodReference)
+            .First(r => r != null && r.Name == "get_Count" && r.DeclaringType.FullName == add.DeclaringType.FullName);
+        // static void RadicalKeep(List<DelayableData> pool, DelayableData d)
+        // { if (pool.Count < 32) pool.Add(d); }
+        var keep = new MethodDefinition("RadicalKeep", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig, module.TypeSystem.Void);
+        keep.Parameters.Add(new ParameterDefinition("pool", ParameterAttributes.None, add.DeclaringType));
+        keep.Parameters.Add(new ParameterDefinition("d", ParameterAttributes.None, data));
+        var il = keep.Body.GetILProcessor();
+        var end = il.Create(Mono.Cecil.Cil.OpCodes.Ret);
+        foreach (var i in new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4, 32),
+            il.Create(Mono.Cecil.Cil.OpCodes.Bge, end), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1),
+            il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, add), end })
+            il.Append(i);
+        type.Methods.Add(keep);
+        foreach (var i in adds) { i.OpCode = Mono.Cecil.Cil.OpCodes.Call; i.Operand = keep; }
+        log.Add("DELAYED actions: 32 kept in " + type.FullName);
+        return adds.Count;
+    }
+
     // Puts `code` before `at`, where the branches to `at` made before now lead to it.
     static void InsertAt(MethodDefinition m, Mono.Cecil.Cil.Instruction at, Mono.Cecil.Cil.Instruction[] code)
     {
@@ -145,6 +225,125 @@ static class ListedStubs
             if (i.Operand == (object)at) i.Operand = code[0];
         var il = m.Body.GetILProcessor();
         foreach (var i in code) il.InsertBefore(at, i);
+    }
+
+    // A save names each quest, dialog and so on by its id, found by going through the whole list of them, asking each for
+    // its interface: 85% of the time a save takes (half a second on the Vita, in play), and much of a load. Now
+    // a dictionary by id, made again when the list's length changes, is asked first; what it can't tell goes the old way.
+    static int SaveIndex(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition group = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "ScriptableSaveDatabase/DataBaseGroup");
+        if (group == null) return 0;
+        FieldDefinition entries = group.Fields.First(f => f.Name == "entries");
+        var find = group.Methods.First(x => x.Name == "GetScriptableFromSavableId");
+        var id = group.Methods.First(x => x.Name == "GetSavableIdFromScriptable");
+        var all = find.Body.Instructions.Concat(id.Body.Instructions).Select(x => x.Operand as MethodReference).Where(r => r != null).ToList();
+        MethodReference item = all.First(r => r.Name == "get_Item"), count = all.First(r => r.Name == "get_Count"),
+            alive = all.First(r => r.Name == "op_Implicit"), guid = all.First(r => r.Name == "GetGuid"), same = all.First(r => r.Name == "op_Equality"
+                && r.DeclaringType.FullName == "System.String");
+        TypeReference saved = guid.DeclaringType, scriptable = id.Parameters[0].ParameterType;
+        // Dictionary<string, ScriptableObject>, from the module's own references to another Dictionary.
+        var other = AssemblyRefs.AllTypes(module.Types).SelectMany(t => t.Methods).Where(x => x.HasBody).SelectMany(x => x.Body.Instructions)
+            .Select(x => x.Operand as MethodReference).Where(r => r != null && r.DeclaringType is GenericInstanceType
+                && r.DeclaringType.GetElementType().FullName == "System.Collections.Generic.Dictionary`2").ToList();
+        var dictionary = new GenericInstanceType(other[0].DeclaringType.GetElementType());
+        dictionary.GenericArguments.Add(module.TypeSystem.String);
+        dictionary.GenericArguments.Add(scriptable);
+        Func<string, int, MethodReference> of = (name, parameters) =>
+        {
+            var r = other.First(x => x.Name == name && x.Parameters.Count == parameters);
+            var made = new MethodReference(r.Name, r.ReturnType, dictionary) { HasThis = r.HasThis, CallingConvention = r.CallingConvention };
+            foreach (var x in r.Parameters) made.Parameters.Add(new ParameterDefinition(x.ParameterType));
+            return made;
+        };
+        // The module has none to set_Item: made from TryGetValue(!0, out !1).
+        var key0 = of("TryGetValue", 2).Parameters;
+        var setItem = new MethodReference("set_Item", module.TypeSystem.Void, dictionary) { HasThis = true };
+        setItem.Parameters.Add(new ParameterDefinition(key0[0].ParameterType));
+        setItem.Parameters.Add(new ParameterDefinition(((ByReferenceType)key0[1].ParameterType).ElementType));
+        var byId = new FieldDefinition("radicalById", FieldAttributes.Private | FieldAttributes.NotSerialized, dictionary);
+        var length = new FieldDefinition("radicalLength", FieldAttributes.Private | FieldAttributes.NotSerialized, module.TypeSystem.Int32);
+        group.Fields.Add(byId);
+        group.Fields.Add(length);
+
+        // ScriptableObject RadicalFind(string id): the live entry of that id, or null when the dictionary can't tell.
+        var m = new MethodDefinition("RadicalFind", MethodAttributes.Private | MethodAttributes.HideBySig, scriptable);
+        m.Parameters.Add(new ParameterDefinition("id", ParameterAttributes.None, module.TypeSystem.String));
+        group.Methods.Add(m);
+        m.Body.InitLocals = true;
+        Func<TypeReference, Mono.Cecil.Cil.VariableDefinition> local = t =>
+        {
+            var v = new Mono.Cecil.Cil.VariableDefinition(t);
+            m.Body.Variables.Add(v);
+            return v;
+        };
+        var at = local(module.TypeSystem.Int32);
+        var entry = local(scriptable);
+        var its = local(saved);
+        var key = local(module.TypeSystem.String);
+        var il = m.Body.GetILProcessor();
+        var none = il.Create(Mono.Cecil.Cil.OpCodes.Ldnull);
+        var make = il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        var look = il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        var test = il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, at);
+        var step = il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, at);
+        var body = il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        foreach (var i in new[] {
+            // if (id == null) return null;
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, none),
+            // if (radicalById == null || radicalLength != entries.Count) {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, byId), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, make),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, length),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count),
+            il.Create(Mono.Cecil.Cil.OpCodes.Beq, look),
+            //     radicalById = new Dictionary<string, ScriptableObject>(); radicalLength = entries.Count;
+            make, il.Create(Mono.Cecil.Cil.OpCodes.Newobj, of(".ctor", 0)), il.Create(Mono.Cecil.Cil.OpCodes.Stfld, byId),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries),
+            il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count), il.Create(Mono.Cecil.Cil.OpCodes.Stfld, length),
+            //     for (int at = 0; at < radicalLength; at++) {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0), il.Create(Mono.Cecil.Cil.OpCodes.Stloc, at), il.Create(Mono.Cecil.Cil.OpCodes.Br, test),
+            //         entry = entries[at]; its = entry as IDatabaseSaved; if (its == null || !entry) continue;
+            body, il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, at), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, item),
+            il.Create(Mono.Cecil.Cil.OpCodes.Stloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Isinst, saved),
+            il.Create(Mono.Cecil.Cil.OpCodes.Stloc, its), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, its), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, step),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Call, alive), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, step),
+            //         key = its.GetGuid(); if (key == null || radicalById.ContainsKey(key)) continue;  // the first of an id, as the scan
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, its), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, guid), il.Create(Mono.Cecil.Cil.OpCodes.Stloc, key),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, key), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, step),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, byId), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, key),
+            il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, of("ContainsKey", 1)), il.Create(Mono.Cecil.Cil.OpCodes.Brtrue, step),
+            //         radicalById[key] = entry; } }
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, byId), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, key),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, setItem),
+            step, il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1), il.Create(Mono.Cecil.Cil.OpCodes.Add), il.Create(Mono.Cecil.Cil.OpCodes.Stloc, at),
+            test, il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, length), il.Create(Mono.Cecil.Cil.OpCodes.Blt, body),
+            // if (!radicalById.TryGetValue(id, out entry) || !entry || ((IDatabaseSaved)entry).GetGuid() != id) return null;
+            look, il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, byId), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Ldloca, entry),
+            il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, of("TryGetValue", 2)), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, none),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Call, alive), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, none),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Castclass, saved), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, guid),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Call, same), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, none),
+            // return entry;
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, entry), il.Create(Mono.Cecil.Cil.OpCodes.Ret), none, il.Create(Mono.Cecil.Cil.OpCodes.Ret) })
+            il.Append(i);
+
+        // GetScriptableFromSavableId, after its test for an empty id: var f = RadicalFind(id); if ((object)f != null) return f;
+        il = find.Body.GetILProcessor();
+        var scan = find.Body.Instructions.First(x => x.OpCode == Mono.Cecil.Cil.OpCodes.Ret).Next;
+        var found = new Mono.Cecil.Cil.VariableDefinition(scriptable);
+        find.Body.Variables.Add(found);
+        InsertAt(find, scan, new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Call, m),
+            il.Create(Mono.Cecil.Cil.OpCodes.Stloc, found), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, found), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, scan),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, found), il.Create(Mono.Cecil.Cil.OpCodes.Ret) });
+        // GetSavableIdFromScriptable, once it has the id: if ((object)RadicalFind(id) != null) return id;
+        il = id.Body.GetILProcessor();
+        scan = id.Body.Instructions.First(x => x.OpCode == Mono.Cecil.Cil.OpCodes.Stloc_0).Next;
+        InsertAt(id, scan, new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc_0), il.Create(Mono.Cecil.Cil.OpCodes.Call, m),
+            il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, scan), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc_0), il.Create(Mono.Cecil.Cil.OpCodes.Ret) });
+        log.Add("SAVE ids by dictionary in " + group.FullName);
+        return 2;
     }
 
     // Every text of the game is in memory in all its languages, 13 MiB, and one is shown. The localization library can keep
