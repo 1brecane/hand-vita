@@ -5898,10 +5898,44 @@ index 1edd194..7858e6d 100644
  // --- Queries (query.cpp) ----------------------------------------------------------------------------------------
  
 diff --git a/runtime/physics2d/query.cpp b/runtime/physics2d/query.cpp
-index 140eb60..955ee3c 100644
+index 140eb60..a0ada8e 100644
 --- a/runtime/physics2d/query.cpp
 +++ b/runtime/physics2d/query.cpp
-@@ -1210,6 +1210,57 @@ Vector2 closest_point(const Collider2D* c, Vector2 p) {
+@@ -1180,6 +1180,25 @@ bool collider_bounds(const Collider2D* c, Vector2& lo, Vector2& hi) {
+     return true;
+ }
+ 
++namespace {
++
++// The least distance two shapes in these boxes can be apart, a little under it: past the best found, a pair (an edge of a
++// long chain, most often) needs no b2Distance. The margin covers the skins, which b2Distance takes off, and rounding.
++float box_gap(const b2AABB& a, const b2AABB& b) {
++    const float x = std::max(0.0f, std::max(a.lowerBound.x - b.upperBound.x, b.lowerBound.x - a.upperBound.x));
++    const float y = std::max(0.0f, std::max(a.lowerBound.y - b.upperBound.y, b.lowerBound.y - a.upperBound.y));
++    const float margin = 8.0f * b2_linearSlop + 1e-5f * (std::fabs(b.lowerBound.x) + std::fabs(b.lowerBound.y));
++    return std::sqrt(x * x + y * y) - margin;
++}
++
++b2AABB box_of(const b2Fixture* fx, int32 child) {
++    b2AABB box;
++    fx->GetShape()->ComputeAABB(&box, fx->GetBody()->GetTransform(), child);
++    return box;
++}
++
++}  // namespace
++
+ Vector2 closest_point(const Collider2D* c, Vector2 p) {
+     prepare_query();
+     if (!detail::in_world(c)) return p;
+@@ -1191,6 +1210,7 @@ Vector2 closest_point(const Collider2D* c, Vector2 p) {
+     for (b2Fixture* fx : c->fixtures) {
+         if (fx->TestPoint(bp)) return p;
+         for (int32 cs = 0; cs < fx->GetShape()->GetChildCount(); cs++) {
++            if (std::isfinite(best) && box_gap(box_of(fx, cs), {bp, bp}) > best) continue;
+             b2DistanceInput in;
+             in.proxyA.Set(fx->GetShape(), cs);
+             in.proxyB.Set(&point, 0);
+@@ -1210,6 +1230,57 @@ Vector2 closest_point(const Collider2D* c, Vector2 p) {
      return out;
  }
  
@@ -5959,7 +5993,17 @@ index 140eb60..955ee3c 100644
  Distance collider_distance(const Collider2D* a, const Collider2D* b) {
      prepare_query();
      Distance d;
-@@ -1229,6 +1280,20 @@ Distance collider_distance(const Collider2D* a, const Collider2D* b) {
+@@ -1218,7 +1289,9 @@ Distance collider_distance(const Collider2D* a, const Collider2D* b) {
+     for (b2Fixture* fa : a->fixtures) {
+         for (b2Fixture* fb : b->fixtures) {
+             for (int32 ca = 0; ca < fa->GetShape()->GetChildCount(); ca++) {
++                const b2AABB box_a = box_of(fa, ca);
+                 for (int32 cb = 0; cb < fb->GetShape()->GetChildCount(); cb++) {
++                    if (std::isfinite(best) && box_gap(box_a, box_of(fb, cb)) > std::max(best, 0.0f)) continue;
+                     b2DistanceInput in;
+                     in.proxyA.Set(fa->GetShape(), ca);
+                     in.proxyB.Set(fb->GetShape(), cb);
+@@ -1229,6 +1302,20 @@ Distance collider_distance(const Collider2D* a, const Collider2D* b) {
                      cache.count = 0;
                      b2DistanceOutput o;
                      b2Distance(&o, &cache, &in);
