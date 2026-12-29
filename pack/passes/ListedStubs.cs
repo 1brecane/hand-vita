@@ -24,7 +24,8 @@ static class ListedStubs
                 n++;
             }
         }
-        return n + CoachTries(module, log) + MouseWhenPresent(module, log);
+        return n + CoachTries(module, log) + MouseWhenPresent(module, log) + OneLanguage(module, log)
+            + TextScratch(module, log);
     }
 
     // The tutorial's coach draws a line at random until it finds one he hasn't said, up to 500 times in one frame. Once
@@ -44,11 +45,97 @@ static class ListedStubs
         return n;
     }
 
+    // Every text makes itself 13 arrays it needs only while its mesh is made: the stacks of open tags, which GenerateTextMesh,
+    // CalculatePreferredValues and PopulateTextProcessingArray reset before use, and the powers of ten, always the same. The
+    // game keeps 3,000 texts loaded, nearly all hidden: 1.5 KB each on the Vita and 40,000 objects for the collector to
+    // visit. Meshes are made one at a time, on the main thread, so all texts share one set.
+    static int TextScratch(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition type = module.GetType("TMPro.TMP_Text");
+        if (type == null) return 0;
+        MethodDefinition ctor = type.Methods.First(m => m.Name == ".ctor" && m.HasBody);
+        var shared = new TypeDefinition("Radical", "TextScratch", TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed
+            | TypeAttributes.BeforeFieldInit, module.TypeSystem.Object);
+        var cctor = new MethodDefinition(".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig
+            | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, module.TypeSystem.Void);
+        var il = cctor.Body.GetILProcessor();
+        Func<Mono.Cecil.Cil.Instruction, MethodReference> made = i => i.OpCode == Mono.Cecil.Cil.OpCodes.Newobj ? (MethodReference)i.Operand : null;
+        // sizeStack is made by the constructor that takes a length; the one that takes an array is there for the other floats.
+        MethodReference single = ctor.Body.Instructions.Select(made).First(r => r != null && r.Parameters.Count == 1 && r.Parameters[0].ParameterType is ArrayType
+            && r.DeclaringType.FullName == "TMPro.TMP_TextProcessingStack`1<System.Single>");
+        int n = 0;
+        foreach (var i in ctor.Body.Instructions.ToList())
+        {
+            bool sizes = made(i) != null && made(i).DeclaringType.FullName == single.DeclaringType.FullName && made(i).Parameters[0].ParameterType.FullName == "System.Int32";
+            if (i.OpCode != Mono.Cecil.Cil.OpCodes.Newarr && !sizes) continue;
+            TypeReference of = sizes ? module.TypeSystem.Single : (TypeReference)i.Operand;
+            // What a text keeps between frames stays its own.
+            if (of.FullName == "UnityEngine.Vector3" || of.FullName == "TMPro.TMP_Text/UnicodeChar") continue;
+            int length = Length(i.Previous);
+            var field = new FieldDefinition("s" + n, FieldAttributes.Assembly | FieldAttributes.Static, new ArrayType(of));
+            shared.Fields.Add(field);
+            il.Append(il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4, length));
+            il.Append(il.Create(Mono.Cecil.Cil.OpCodes.Newarr, of));
+            il.Append(il.Create(Mono.Cecil.Cil.OpCodes.Stsfld, field));
+            var from = sizes ? i.Previous : i;
+            if (!sizes) { i.Previous.OpCode = Mono.Cecil.Cil.OpCodes.Nop; i.Previous.Operand = null; }
+            from.OpCode = Mono.Cecil.Cil.OpCodes.Ldsfld;
+            from.Operand = field;
+            if (sizes) i.Operand = single;
+            n++;
+        }
+        if (n != 13) throw new InvalidOperationException("TMP_Text: " + n + " scratch arrays, not 13");
+        // The stacks themselves too: without them a text takes 1.2 KB, not 1.5, and the collector fits three in a page, not two.
+        var stacks = type.Fields.Where(f => !f.IsStatic && (f.Name == "k_Power" || f.Name == "m_TextStyleStacks" || f.Name != "m_FontWeightStack"
+            && f.FieldType.FullName.StartsWith("TMPro.TMP_TextProcessingStack`1<") && !(f.FieldType is ArrayType))).ToList();
+        if (stacks.Count != 13) throw new InvalidOperationException("TMP_Text: " + stacks.Count + " stacks, not 13");
+        foreach (var f in stacks) f.IsStatic = true;
+        foreach (MethodDefinition m in AssemblyRefs.AllTypes(module.Types).SelectMany(t => t.Methods).Where(m => m.HasBody))
+        {
+            Func<Mono.Cecil.Cil.Instruction, bool> uses = i => i.Operand is FieldReference && ((FieldReference)i.Operand).DeclaringType.FullName == type.FullName
+                && stacks.Any(x => x.Name == ((FieldReference)i.Operand).Name);
+            if (!m.Body.Instructions.Any(uses)) continue;
+            LongBranches(m);  // the added instructions may put a target out of a short branch's reach
+            foreach (var i in m.Body.Instructions.Where(uses).ToList())
+            {
+                var f = (FieldReference)i.Operand;
+                var ops = m.Body.GetILProcessor();
+                if (i.OpCode == Mono.Cecil.Cil.OpCodes.Stfld)
+                {
+                    // object, value: the value goes to the static field, then the object is dropped
+                    ops.InsertAfter(i, ops.Create(Mono.Cecil.Cil.OpCodes.Pop));
+                    i.OpCode = Mono.Cecil.Cil.OpCodes.Stsfld;
+                }
+                else if (i.OpCode == Mono.Cecil.Cil.OpCodes.Ldfld || i.OpCode == Mono.Cecil.Cil.OpCodes.Ldflda)
+                {
+                    // drop the object here, where branches lead, then load the static field
+                    ops.InsertAfter(i, ops.Create(i.OpCode == Mono.Cecil.Cil.OpCodes.Ldfld ? Mono.Cecil.Cil.OpCodes.Ldsfld : Mono.Cecil.Cil.OpCodes.Ldsflda, f));
+                    i.OpCode = Mono.Cecil.Cil.OpCodes.Pop;
+                    i.Operand = null;
+                }
+                else throw new InvalidOperationException("TMP_Text: " + i + " in " + m.FullName);
+            }
+        }
+        il.Append(il.Create(Mono.Cecil.Cil.OpCodes.Ret));
+        shared.Methods.Add(cctor);
+        module.Types.Add(shared);
+        log.Add("TEXT scratch shared: " + n + " arrays of " + type.FullName);
+        return n;
+    }
+
     static void LongBranches(MethodDefinition m)
     {
         var all = typeof(Mono.Cecil.Cil.OpCodes).GetFields().Select(f => (Mono.Cecil.Cil.OpCode)f.GetValue(null)).ToList();
         foreach (var i in m.Body.Instructions.Where(i => i.OpCode.OperandType == Mono.Cecil.Cil.OperandType.ShortInlineBrTarget))
             i.OpCode = all.First(o => o.OperandType == Mono.Cecil.Cil.OperandType.InlineBrTarget && o.Name + ".s" == i.OpCode.Name);
+    }
+
+    static int Length(Mono.Cecil.Cil.Instruction i)
+    {
+        if (i.OpCode == Mono.Cecil.Cil.OpCodes.Ldc_I4_S) return (sbyte)i.Operand;
+        if (i.OpCode == Mono.Cecil.Cil.OpCodes.Ldc_I4) return (int)i.Operand;
+        if (i.OpCode.Code >= Mono.Cecil.Cil.Code.Ldc_I4_0 && i.OpCode.Code <= Mono.Cecil.Cil.Code.Ldc_I4_8) return i.OpCode.Code - Mono.Cecil.Cil.Code.Ldc_I4_0;
+        throw new InvalidOperationException("no constant length: " + i);
     }
 
     // Puts `code` before `at`, where the branches to `at` made before now lead to it.
@@ -58,6 +145,91 @@ static class ListedStubs
             if (i.Operand == (object)at) i.Operand = code[0];
         var il = m.Body.GetILProcessor();
         foreach (var i in code) il.InsertBefore(at, i);
+    }
+
+    // Every text of the game is in memory in all its languages, 13 MiB, and one is shown. The localization library can keep
+    // the others in files and read one when it is chosen, which the game leaves off: on, here. Its files are written once,
+    // not at every start (the source's version is in their names).
+    static int OneLanguage(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition source = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "I2.Loc.LanguageSourceData");
+        if (source == null) return 0;
+        TypeDefinition storage = AssemblyRefs.AllTypes(module.Types).First(t => t.FullName == "I2.Loc.PersistentStorage");
+        var allow = source.Methods.First(x => x.Name == "AllowUnloadingLanguages");
+        allow.Body.Instructions.Clear();
+        allow.Body.Variables.Clear();
+        var il = allow.Body.GetILProcessor();
+        il.Append(il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1));
+        il.Append(il.Create(Mono.Cecil.Cil.OpCodes.Ret));
+
+        var name = source.Methods.First(x => x.Name == "GetSavedLanguageFileName");
+        var underscore = name.Body.Instructions.First(x => x.OpCode == Mono.Cecil.Cil.OpCodes.Ldstr && (string)x.Operand == "_");
+        il = name.Body.GetILProcessor();
+        il.InsertBefore(underscore, il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0));
+        underscore.OpCode = Mono.Cecil.Cil.OpCodes.Ldfld;
+        underscore.Operand = source.Fields.First(f => f.Name == "Google_LastUpdatedVersion");
+
+        // Once every language has its file (the marker says so) the engine leaves the texts out of what it reads, so that
+        // they never take memory (runtime/assets/managed_fields.cpp), and the language in use comes from its file:
+        //   if (HasFile(Temporary, marker, false)) {
+        //       for (int i = 0; i < mLanguages.Count; i++)
+        //           if (IsCurrentLanguage(i)) {
+        //               if (HasFile(Temporary, GetSavedLanguageFileName(i), false)) LoadLanguage(i, true, true, true, true);
+        //               else DeleteFile(Temporary, marker, false);  // of other data: written again at the next start
+        //           }
+        //       return;
+        //   }
+        //   ... the original: a file for each language, then only the one in use stays ...
+        //   if (HasFile(Temporary, GetSavedLanguageFileName(mLanguages.Count - 1), false)) SaveFile(Temporary, marker, "1", false);
+        const string marker = "LangSource_ready";
+        var save = source.Methods.First(x => x.Name == "SaveLanguages");
+        var code = save.Body.Instructions;
+        var languages = source.Fields.First(f => f.Name == "mLanguages");
+        var count = code.Select(x => x.Operand as MethodReference).First(r => r != null && r.Name == "get_Count"
+            && r.DeclaringType.FullName == languages.FieldType.FullName);
+        var hasFile = storage.Methods.First(x => x.Name == "HasFile");
+        var isCurrent = source.Methods.First(x => x.Name == "IsCurrentLanguage");
+        var load = source.Methods.First(x => x.Name == "LoadLanguage" && x.Parameters.Count == 5);
+        il = save.Body.GetILProcessor();
+        var original = code.Where(x => x.OpCode == Mono.Cecil.Cil.OpCodes.Ret).ElementAt(1).Next;
+        var last = code.Last();
+        var n = new Mono.Cecil.Cil.VariableDefinition(module.TypeSystem.Int32);
+        save.Body.Variables.Add(n);
+        var test = il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, n);
+        var step = il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, n);
+        var body = il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        var gone = il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_2);
+        var start = new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_2), il.Create(Mono.Cecil.Cil.OpCodes.Ldstr, marker), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0),
+            il.Create(Mono.Cecil.Cil.OpCodes.Call, hasFile), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, original),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0), il.Create(Mono.Cecil.Cil.OpCodes.Stloc, n), il.Create(Mono.Cecil.Cil.OpCodes.Br, test),
+            body, il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, n), il.Create(Mono.Cecil.Cil.OpCodes.Call, isCurrent),
+            il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, step),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_2), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, n),
+            il.Create(Mono.Cecil.Cil.OpCodes.Call, name), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0), il.Create(Mono.Cecil.Cil.OpCodes.Call, hasFile),
+            il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, gone),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldloc, n), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1),
+            il.Create(Mono.Cecil.Cil.OpCodes.Call, load), il.Create(Mono.Cecil.Cil.OpCodes.Br, step),
+            gone, il.Create(Mono.Cecil.Cil.OpCodes.Ldstr, marker), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0),
+            il.Create(Mono.Cecil.Cil.OpCodes.Call, storage.Methods.First(x => x.Name == "DeleteFile")), il.Create(Mono.Cecil.Cil.OpCodes.Pop),
+            step, il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1), il.Create(Mono.Cecil.Cil.OpCodes.Add), il.Create(Mono.Cecil.Cil.OpCodes.Stloc, n),
+            test, il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, languages),
+            il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count), il.Create(Mono.Cecil.Cil.OpCodes.Blt, body), il.Create(Mono.Cecil.Cil.OpCodes.Ret) };
+        InsertAt(save, original, start);
+        last.OpCode = Mono.Cecil.Cil.OpCodes.Nop;
+        var end = il.Create(Mono.Cecil.Cil.OpCodes.Ret);
+        foreach (var i in new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_2), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, languages), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1),
+            il.Create(Mono.Cecil.Cil.OpCodes.Sub), il.Create(Mono.Cecil.Cil.OpCodes.Call, name), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0),
+            il.Create(Mono.Cecil.Cil.OpCodes.Call, hasFile), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, end),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_2), il.Create(Mono.Cecil.Cil.OpCodes.Ldstr, marker), il.Create(Mono.Cecil.Cil.OpCodes.Ldstr, "1"),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0), il.Create(Mono.Cecil.Cil.OpCodes.Call, storage.Methods.First(x => x.Name == "SaveFile")),
+            il.Create(Mono.Cecil.Cil.OpCodes.Pop), end })
+            il.Append(i);
+        log.Add("LANGUAGE one in memory: " + source.FullName);
+        return 3;
     }
 
     // The menus look for what is under the mouse every frame, through every panel, whether there is a mouse or not:

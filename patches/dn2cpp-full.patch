@@ -287,7 +287,7 @@ index 153d6e7..ecdfb7f 100644
          {
              if (!state.entries.empty() && state.entries.back().fn == rows[i].fn)
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index a8cca80..94149d3 100644
+index a8cca80..6bf59ec 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -399,7 +399,16 @@ index a8cca80..94149d3 100644
  #ifdef __EMSCRIPTEN__
      // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
      // (gcconfig.h: DATASTART == DATAEND), so no data-segment global — neither a
-@@ -1135,7 +1219,14 @@ void* dn2cpp_alloc_atomic(size_t size)
+@@ -544,6 +628,8 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
+     GC_REGISTER_DISPLACEMENT(1);
+     GC_REGISTER_DISPLACEMENT(2);
+     GC_REGISTER_DISPLACEMENT(3);
++    // A string's characters, right after its header (dn2cpp_string_alloc).
++    GC_REGISTER_DISPLACEMENT(sizeof(Dn2CppString));
+ 
+     // GC collection mode. The default comes from g_gc_incremental_default (console
+     // = stop-the-world, Godot = incremental); the environment overrides it, then
+@@ -1135,7 +1221,14 @@ void* dn2cpp_alloc_atomic(size_t size)
      void* p = std::malloc(size);
  #endif
      if (p == nullptr)
@@ -414,7 +423,7 @@ index a8cca80..94149d3 100644
      gc_account_alloc(size);
      return p;
  }
-@@ -1189,8 +1280,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
+@@ -1189,8 +1282,8 @@ void dn2cpp_gc_memmove_refs(void* destination, const void* source, size_t bytes)
  {
      if (bytes == 0)
          return;
@@ -424,7 +433,7 @@ index a8cca80..94149d3 100644
  }
  
  int dn2cpp_gc_kernel_write_unsafe(const void* p)
-@@ -1355,6 +1446,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1355,6 +1448,8 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
      // (mixing the two allocator families corrupts the heap on Windows).
  #if defined(_WIN32)
      void* p = _aligned_malloc(rounded, effAlign);
@@ -433,7 +442,7 @@ index a8cca80..94149d3 100644
  #elif defined(__ANDROID__)
      // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
      // from a much lower API and is freed with plain free() just like
-@@ -1567,6 +1660,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
+@@ -1567,6 +1662,25 @@ Dn2CppObject* dn2cpp_finalizer_spill_pop()
      }
  }
  
@@ -459,7 +468,7 @@ index a8cca80..94149d3 100644
  void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
  {
      // Fast path: claim a ring slot only when there is room (a CAS claim, not a
-@@ -1584,6 +1696,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1584,6 +1698,9 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
              // exceeds any fixed capacity, and real .NET's f-reachable queue
              // never drops or blocks.
              dn2cpp_finalizer_spill_push(static_cast<Dn2CppObject*>(obj));
@@ -469,7 +478,7 @@ index a8cca80..94149d3 100644
              return;
          }
          // Release-store publishes obj: it pairs with the finalizer thread's
-@@ -1593,11 +1708,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
+@@ -1593,11 +1710,14 @@ void GC_CALLBACK dn2cpp_finalizer_callback(void* obj, void* /* clientData */)
          // drained and cleared.
          if (g_finalizer_head.compare_exchange_weak(h, h + 1, std::memory_order_relaxed))
          {
@@ -486,7 +495,7 @@ index a8cca80..94149d3 100644
              return;
          }
      }
-@@ -2126,7 +2244,30 @@ void dn2cpp_finalizer_thread_main()
+@@ -2126,7 +2246,30 @@ void dn2cpp_finalizer_thread_main()
                  dn2cpp_scrub_stack();
                  ranSinceIdle = false;
              }
@@ -517,7 +526,7 @@ index a8cca80..94149d3 100644
              continue;
          }
          // Clear the slot before running the finalizer: a wrapped producer can
-@@ -2159,6 +2300,10 @@ void dn2cpp_ensure_finalizer_thread()
+@@ -2159,6 +2302,10 @@ void dn2cpp_ensure_finalizer_thread()
      std::call_once(once, [] {
          g_finalizer_ring = static_cast<std::atomic<Dn2CppObject*>*>(
              GC_MALLOC_UNCOLLECTABLE(sizeof(std::atomic<Dn2CppObject*>) * kFinalizerRingCapacity));
@@ -528,7 +537,7 @@ index a8cca80..94149d3 100644
      });
      // Manual-drain mode (Godot): no background thread — the ring is drained
      // on the calling thread via dn2cpp_gc_drain_finalizers(). The GC callback
-@@ -2193,6 +2338,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
+@@ -2193,6 +2340,9 @@ int32_t dn2cpp_finalizer_quiesce(std::chrono::steady_clock::time_point deadline,
              return 0;
      }
      g_finalizer_stop.store(1, std::memory_order_release);
@@ -538,7 +547,7 @@ index a8cca80..94149d3 100644
      while (g_finalizer_exited.load(std::memory_order_acquire) == 0)
      {
          if (!infinite && std::chrono::steady_clock::now() >= deadline)
-@@ -2389,6 +2537,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
+@@ -2389,6 +2539,17 @@ static void* GC_CALLBACK dn2cpp_gc_finalizer_dispatch_busy(void* result)
  }
  #endif
  
@@ -556,7 +565,7 @@ index a8cca80..94149d3 100644
  void dn2cpp_gc_collect()
  {
  #ifdef DN2CPP_USE_BOEHM_GC
-@@ -2849,8 +3008,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
+@@ -2849,8 +3010,9 @@ Dn2CppObject* dn2cpp_dependenthandle_target_and_dependent(Dn2CppDependentHandle
      // The ephemeron read contract: the dependent is handed out only while the
      // target is still alive (a collected/nulled target yields (null, null)).
      Dn2CppObject* target = dn2cpp_dependenthandle_target(h);
@@ -567,7 +576,7 @@ index a8cca80..94149d3 100644
      return target;
  }
  
-@@ -3081,3 +3241,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3081,3 +3243,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
@@ -1254,6 +1263,47 @@ index 689bd02..b9be5ad 100644
 +        Dn2CppBaseCondVar::notify_all();
      }
  };
+diff --git a/runtime/core/intrinsics/dn2cpp_string_core.cpp b/runtime/core/intrinsics/dn2cpp_string_core.cpp
+index 34de8e9..5495831 100644
+--- a/runtime/core/intrinsics/dn2cpp_string_core.cpp
++++ b/runtime/core/intrinsics/dn2cpp_string_core.cpp
+@@ -55,9 +55,12 @@ Dn2CppString* dn2cpp_string_literal(const char16_t* chars, int32_t length)
+     return dn2cpp_string_intern(s);
+ }
+ 
+-// Allocates a UTF-16 string of `length` code units (NUL-terminated). The buffer
+-// holds no managed pointers, so it is allocated atomically (unscanned) to keep
+-// string data out of the GC mark phase. Atomic blocks are not zero-filled, so
++// Allocates a UTF-16 string of `length` code units (NUL-terminated), its characters
++// right after its header in one block: half the blocks to allocate and mark, and
++// no second block's rounding. The only pointers in it are to static data and to
++// itself, so it is allocated atomically (unscanned) to keep string data out of the
++// GC mark phase. dn2cpp_runtime_init registers the characters' displacement, for a
++// heap word that holds only them. Atomic blocks are not zero-filled, so
+ // every caller must fill [0, length) itself; the under-filling callers below
+ // memset to match .NET's zeroed GC memory.
+ Dn2CppString* dn2cpp_string_alloc(char16_t** outBuf, int32_t length)
+@@ -66,15 +69,15 @@ Dn2CppString* dn2cpp_string_alloc(char16_t** outBuf, int32_t length)
+         dn2cpp_fail("managed string allocator received a negative length");
+     constexpr size_t kTerminator = 1;
+     if (static_cast<size_t>(length) >
+-        std::numeric_limits<size_t>::max() / sizeof(char16_t) - kTerminator)
++        (std::numeric_limits<size_t>::max() - sizeof(Dn2CppString)) / sizeof(char16_t) - kTerminator)
+         dn2cpp_throw_out_of_memory();
+-    char16_t* buf = static_cast<char16_t*>(
+-        dn2cpp_alloc_atomic((static_cast<size_t>(length) + 1) * sizeof(char16_t)));
++    auto* s = static_cast<Dn2CppString*>(
++        dn2cpp_alloc_atomic(sizeof(Dn2CppString) + (static_cast<size_t>(length) + 1) * sizeof(char16_t)));
++    char16_t* buf = reinterpret_cast<char16_t*>(s + 1);
+     buf[length] = u'\0';
+-    auto* s = static_cast<Dn2CppString*>(dn2cpp_alloc(sizeof(Dn2CppString)));
+     s->type = &dn2cpp_string_type;
+     s->length = length;
+-    dn2cpp_gc_store_ref(&s->chars, static_cast<const char16_t*>(buf));
++    s->chars = buf;
+     *outBuf = buf;
+     return s;
+ }
 diff --git a/runtime/core/intrinsics/dn2cpp_system_array.cpp b/runtime/core/intrinsics/dn2cpp_system_array.cpp
 index 2971621..40fb94d 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_array.cpp

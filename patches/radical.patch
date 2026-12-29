@@ -1,5 +1,17 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 41ac5f0..681871c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -488,6 +488,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
+ 
+   radical_add_test(language SOURCES tests/core/language_test.cpp runtime/core/language.cpp)
+   radical_add_test(env_switch SOURCES tests/core/env_switch_test.cpp)
++  radical_add_test(asset_tables SOURCES tests/assets/asset_tables_test.cpp)
+   radical_add_test(data_pack_check SOURCES tests/core/data_pack_check_test.cpp runtime/core/data_pack_check.cpp)
+   radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
+   radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
 diff --git a/docs/run-harness.md b/docs/run-harness.md
-index eefd0bf..b2f28ac 100644
+index eefd0bf..2313fe1 100644
 --- a/docs/run-harness.md
 +++ b/docs/run-harness.md
 @@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
@@ -10,10 +22,12 @@ index eefd0bf..b2f28ac 100644
  | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
  | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
  | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
-@@ -43,6 +44,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -43,6 +44,9 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
++| `RADICAL_ONE_LANGUAGE=0` | reads I2 Localization's texts in every language even when the game has them in files | `runtime/assets/managed_fields.cpp` |
++| `RADICAL_WINDOWS_PAD_MAPS=0` | reads Rewired's controller maps for every platform, not only Windows' (`WindowsPlayer` only) | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=<n>` | a render texture among the game's assets is at most this high, its shape kept | `runtime/render/texture.cpp` |
  | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
  | `RADICAL_GPU_PROFILE=gpu` or `gpu-split` | On PS Vita, `gpu` logs hardware scene times (`gxm-gpu-profile`). Limit the interval with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`. The `gpu-split` mode inserts extra scene boundaries to isolate passes. Measure normal frame times separately with profiling off. | `runtime/gfx/gxm/device_gxm.cpp` |
@@ -1176,6 +1190,188 @@ index 0000000..d1385ea
 +void read_ahead_shutdown();
 +
 +}  // namespace radical::anim
+diff --git a/runtime/assets/asset_tables.h b/runtime/assets/asset_tables.h
+new file mode 100644
+index 0000000..83205a1
+--- /dev/null
++++ b/runtime/assets/asset_tables.h
+@@ -0,0 +1,176 @@
++// The two tables of every loaded persistent asset: (file, path id) -> object, and object -> handle.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include "core/heap_bytes.h"
++#include "serialize/object_handle.h"
++
++namespace radical {
++class Object;
++}
++
++namespace radical::assets {
++
++// Open-addressed (linear probing, backward-shift deletion), in 32 parts that each grow by a quarter. One table that doubles
++// needs its new size in one piece beside the old one: 6 MiB at 92,000 assets, which a Vita near its limit doesn't have.
++// Traits: Slot, Key, empty(slot), same(slot, key), key(slot), hash(key) (64 well-mixed bits).
++template<class Traits>
++class PartedTable {
++public:
++    using Slot = typename Traits::Slot;
++    using Key = typename Traits::Key;
++
++    Slot* find(const Key& k) {
++        const uint64_t h = Traits::hash(k);
++        Part& p = parts_[h % kParts];
++        if (p.slots.empty()) return nullptr;
++        for (size_t i = home(h, p); !Traits::empty(p.slots[i]); i = next(i, p))
++            if (Traits::same(p.slots[i], k)) return &p.slots[i];
++        return nullptr;
++    }
++    // The key's slot; `fresh`, which holds the key, is put there if it had none.
++    Slot& upsert(const Key& k, const Slot& fresh) {
++        const uint64_t h = Traits::hash(k);
++        Part& p = parts_[h % kParts];
++        if (!p.slots.empty()) {
++            size_t i = home(h, p);
++            for (; !Traits::empty(p.slots[i]); i = next(i, p))
++                if (Traits::same(p.slots[i], k)) return p.slots[i];
++            if (has_room(p)) return place(p, i, fresh);
++        }
++        grow(p);
++        size_t i = home(h, p);
++        while (!Traits::empty(p.slots[i])) i = next(i, p);
++        return place(p, i, fresh);
++    }
++    // `s` came from find(), with no change since.
++    void erase(Slot* s) {
++        Part& p = parts_[Traits::hash(Traits::key(*s)) % kParts];
++        size_t i = size_t(s - p.slots.data());
++        for (size_t j = next(i, p); !Traits::empty(p.slots[j]); j = next(j, p)) {
++            const size_t h = home(Traits::hash(Traits::key(p.slots[j])), p);
++            if (distance(h, j, p) >= distance(i, j, p)) {
++                p.slots[i] = p.slots[j];
++                i = j;
++            }
++        }
++        p.slots[i] = Slot{};
++        p.used--;
++    }
++    size_t size() const {
++        size_t n = 0;
++        for (const Part& p : parts_) n += p.used;
++        return n;
++    }
++    HeapBytes memory_bytes() const {
++        HeapBytes h;
++        for (const Part& p : parts_) h.add(p.slots.capacity() * sizeof(Slot));
++        return h;
++    }
++
++private:
++    static constexpr size_t kParts = 32;
++    struct Part {
++        std::vector<Slot> slots;
++        size_t used = 0;
++    };
++    Part parts_[kParts];
++
++    static bool has_room(const Part& p) { return (p.used + 1) * 4 <= p.slots.size() * 3; }
++    static size_t home(uint64_t h, const Part& p) { return size_t(((h >> 32) * uint64_t(p.slots.size())) >> 32); }
++    static size_t next(size_t i, const Part& p) { return i + 1 == p.slots.size() ? 0 : i + 1; }
++    static size_t distance(size_t from, size_t to, const Part& p) { return to >= from ? to - from : to + p.slots.size() - from; }
++    static Slot& place(Part& p, size_t i, const Slot& s) {
++        p.slots[i] = s;
++        p.used++;
++        return p.slots[i];
++    }
++    static void grow(Part& p) {
++        Part bigger;
++        bigger.slots.resize(p.slots.empty() ? 32 : p.slots.size() + p.slots.size() / 4);
++        for (const Slot& s : p.slots) {
++            if (Traits::empty(s)) continue;
++            size_t i = home(Traits::hash(Traits::key(s)), bigger);
++            while (!Traits::empty(bigger.slots[i])) i = next(i, bigger);
++            place(bigger, i, s);
++        }
++        std::swap(p.slots, bigger.slots);
++    }
++};
++
++inline uint64_t mix_bits(uint64_t x) {
++    x ^= x >> 31;
++    x *= 0x94D049BB133111EBull;
++    return x ^ (x >> 32);
++}
++
++// (file, path_id) -> Object* (or a sentinel while a factory is in progress).
++struct AssetCache {
++    struct Traits {
++        struct Slot {
++            const serialize::SerializedFile* file = nullptr;
++            int64_t path_id = 0;
++            Object* object = nullptr;
++        };
++        using Key = std::pair<const serialize::SerializedFile*, int64_t>;
++        static bool empty(const Slot& s) { return !s.file; }
++        static bool same(const Slot& s, const Key& k) { return s.file == k.first && s.path_id == k.second; }
++        static Key key(const Slot& s) { return {s.file, s.path_id}; }
++        static uint64_t hash(const Key& k) {
++            const uint64_t a = uint64_t(reinterpret_cast<uintptr_t>(k.first)) >> 3;
++            return mix_bits((a * 0x9E3779B97F4A7C15ull) ^ (uint64_t(k.second) * 0xBF58476D1CE4E5B9ull));
++        }
++    };
++    PartedTable<Traits> table;
++
++    Object** find(const serialize::SerializedFile* f, int64_t path_id) {
++        if (!f) return nullptr;
++        auto* s = table.find({f, path_id});
++        return s ? &s->object : nullptr;
++    }
++    Object*& upsert(const serialize::SerializedFile* f, int64_t path_id) {
++        return table.upsert({f, path_id}, {f, path_id, nullptr}).object;
++    }
++    void erase_if_matches(const serialize::SerializedFile* f, int64_t path_id, const Object* expected) {
++        if (!f) return;
++        if (auto* s = table.find({f, path_id}); s && s->object == expected) table.erase(s);
++    }
++    HeapBytes memory_bytes() const { return table.memory_bytes(); }
++};
++
++// Object* -> ObjectHandle for the persistent assets in the cache. Scene objects live in SceneLoadState::origins while
++// their SceneLoadScope is active and take 0 bytes after load.
++struct OriginTable {
++    struct Traits {
++        struct Slot {
++            const Object* obj = nullptr;
++            serialize::ObjectHandle handle;
++        };
++        using Key = const Object*;
++        static bool empty(const Slot& s) { return !s.obj; }
++        static bool same(const Slot& s, Key k) { return s.obj == k; }
++        static Key key(const Slot& s) { return s.obj; }
++        static uint64_t hash(Key p) { return mix_bits((uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3) * 0x9E3779B97F4A7C15ull); }
++    };
++    PartedTable<Traits> table;
++
++    serialize::ObjectHandle find(const Object* p) {
++        auto* s = p ? table.find(p) : nullptr;
++        return s ? s->handle : serialize::ObjectHandle{};
++    }
++    void insert_or_assign(const Object* p, serialize::ObjectHandle h) { table.upsert(p, {p, h}).handle = h; }
++    bool erase(const Object* p, serialize::ObjectHandle& out) {
++        auto* s = p ? table.find(p) : nullptr;
++        if (!s) return false;
++        out = s->handle;
++        table.erase(s);
++        return true;
++    }
++    HeapBytes memory_bytes() const { return table.memory_bytes(); }
++};
++
++}  // namespace radical::assets
 diff --git a/runtime/assets/assets.cmake b/runtime/assets/assets.cmake
 index 912fce2..70c1a58 100644
 --- a/runtime/assets/assets.cmake
@@ -1188,10 +1384,169 @@ index 912fce2..70c1a58 100644
  )
  target_link_libraries(radical_runtime PUBLIC radical_serialize)
 diff --git a/runtime/assets/assets.cpp b/runtime/assets/assets.cpp
-index 8284971..dde6bc1 100644
+index 8284971..8a6166d 100644
 --- a/runtime/assets/assets.cpp
 +++ b/runtime/assets/assets.cpp
-@@ -291,9 +291,7 @@ profile::Counter* load_counter(int32_t class_id) {
+@@ -11,6 +11,7 @@
+ #include <unordered_set>
+ 
+ #include "assets/asset_objects.h"
++#include "assets/asset_tables.h"
+ #include "assets/managed_fields.h"
+ #include "assets/scene.h"
+ #include "core/frame_counts.h"
+@@ -41,150 +42,6 @@ bool g_open = false;
+ 
+ Object* kLoadingSentinel() { return reinterpret_cast<Object*>(uintptr_t(1)); }
+ 
+-// Open-addressed table (linear probing, backward-shift deletion) mapping (file, path_id) -> Object*
+-// (or kLoadingSentinel() while a factory is in progress). 24 B/slot, one contiguous allocation.
+-struct AssetCache {
+-    struct Slot {
+-        const ser::SerializedFile* file = nullptr;
+-        int64_t path_id = 0;
+-        Object* object = nullptr;
+-    };
+-    std::vector<Slot> slots;
+-    size_t used = 0;
+-
+-    static size_t hash(const ser::SerializedFile* f, int64_t path_id) {
+-        uint64_t a = uint64_t(reinterpret_cast<uintptr_t>(f)) >> 3;
+-        uint64_t b = uint64_t(path_id);
+-        uint64_t x = (a * 0x9E3779B97F4A7C15ull) ^ (b * 0xBF58476D1CE4E5B9ull);
+-        return size_t(x ^ (x >> 31));
+-    }
+-    size_t mask() const { return slots.size() - 1; }
+-    void rehash(size_t next_cap) {
+-        std::vector<Slot> grown(next_cap);
+-        std::vector<Slot> old;
+-        old.swap(slots);
+-        slots.swap(grown);
+-        for (const Slot& s : old) {
+-            if (!s.file) continue;
+-            size_t i = hash(s.file, s.path_id) & mask();
+-            while (slots[i].file) i = (i + 1) & mask();
+-            slots[i] = s;
+-        }
+-    }
+-    Object** find(const ser::SerializedFile* f, int64_t path_id) {
+-        if (slots.empty() || !f) return nullptr;
+-        for (size_t i = hash(f, path_id) & mask(); slots[i].file; i = (i + 1) & mask()) {
+-            if (slots[i].file == f && slots[i].path_id == path_id) return &slots[i].object;
+-        }
+-        return nullptr;
+-    }
+-    Object*& upsert(const ser::SerializedFile* f, int64_t path_id) {
+-        if (slots.empty() || (used + 1) * 10 > slots.size() * 7)
+-            rehash(slots.empty() ? 1024 : slots.size() * 2);
+-        size_t i = hash(f, path_id) & mask();
+-        while (slots[i].file) {
+-            if (slots[i].file == f && slots[i].path_id == path_id) return slots[i].object;
+-            i = (i + 1) & mask();
+-        }
+-        slots[i] = Slot{f, path_id, nullptr};
+-        used++;
+-        return slots[i].object;
+-    }
+-    void erase_if_matches(const ser::SerializedFile* f, int64_t path_id, const Object* expected) {
+-        if (slots.empty() || !f) return;
+-        size_t i = hash(f, path_id) & mask();
+-        while (slots[i].file && !(slots[i].file == f && slots[i].path_id == path_id)) i = (i + 1) & mask();
+-        if (!slots[i].file || slots[i].object != expected) return;
+-        for (size_t j = (i + 1) & mask(); slots[j].file; j = (j + 1) & mask()) {
+-            const size_t home = hash(slots[j].file, slots[j].path_id) & mask();
+-            if (((j - home) & mask()) >= ((j - i) & mask())) {
+-                slots[i] = slots[j];
+-                i = j;
+-            }
+-        }
+-        slots[i] = Slot{};
+-        used--;
+-    }
+-    HeapBytes memory_bytes() const {
+-        HeapBytes h;
+-        h.add(slots.capacity() * sizeof(Slot));
+-        return h;
+-    }
+-};
+-
+-// Open-addressed reverse map Object* -> ObjectHandle for persistent assets in g_cache.
+-// Scene objects live in SceneLoadState::origins while their SceneLoadScope is active and take 0 bytes after load.
+-struct OriginTable {
+-    struct Slot {
+-        const Object* obj = nullptr;
+-        ser::ObjectHandle handle;
+-    };
+-    std::vector<Slot> slots;
+-    size_t used = 0;
+-
+-    static size_t hash(const Object* p) {
+-        uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3;
+-        x *= 0x9E3779B97F4A7C15ull;
+-        return size_t(x ^ (x >> 29));
+-    }
+-    size_t mask() const { return slots.size() - 1; }
+-    void rehash(size_t next_cap) {
+-        std::vector<Slot> grown(next_cap);
+-        std::vector<Slot> old;
+-        old.swap(slots);
+-        slots.swap(grown);
+-        for (const Slot& s : old) {
+-            if (!s.obj) continue;
+-            size_t i = hash(s.obj) & mask();
+-            while (slots[i].obj) i = (i + 1) & mask();
+-            slots[i] = s;
+-        }
+-    }
+-    ser::ObjectHandle find(const Object* p) const {
+-        if (slots.empty() || !p) return {};
+-        for (size_t i = hash(p) & mask(); slots[i].obj; i = (i + 1) & mask()) {
+-            if (slots[i].obj == p) return slots[i].handle;
+-        }
+-        return {};
+-    }
+-    void insert_or_assign(const Object* p, ser::ObjectHandle h) {
+-        if (slots.empty() || (used + 1) * 10 > slots.size() * 7)
+-            rehash(slots.empty() ? 1024 : slots.size() * 2);
+-        size_t i = hash(p) & mask();
+-        while (slots[i].obj) {
+-            if (slots[i].obj == p) {
+-                slots[i].handle = h;
+-                return;
+-            }
+-            i = (i + 1) & mask();
+-        }
+-        slots[i] = Slot{p, h};
+-        used++;
+-    }
+-    bool erase(const Object* p, ser::ObjectHandle& out) {
+-        if (slots.empty() || !p) return false;
+-        size_t i = hash(p) & mask();
+-        while (slots[i].obj && slots[i].obj != p) i = (i + 1) & mask();
+-        if (!slots[i].obj) return false;
+-        out = slots[i].handle;
+-        for (size_t j = (i + 1) & mask(); slots[j].obj; j = (j + 1) & mask()) {
+-            const size_t home = hash(slots[j].obj) & mask();
+-            if (((j - home) & mask()) >= ((j - i) & mask())) {
+-                slots[i] = slots[j];
+-                i = j;
+-            }
+-        }
+-        slots[i] = Slot{};
+-        used--;
+-        return true;
+-    }
+-    HeapBytes memory_bytes() const {
+-        HeapBytes h;
+-        h.add(slots.capacity() * sizeof(Slot));
+-        return h;
+-    }
+-};
+-
+ struct Entry {
+     Object* object = nullptr;
+     bool loading = false;
+@@ -291,9 +148,7 @@ profile::Counter* load_counter(int32_t class_id) {
  }
  
  bool is_scene_file(const ser::SerializedFile* f) {
@@ -1202,7 +1557,7 @@ index 8284971..dde6bc1 100644
  }
  
  // Unity's managed class names for the native classes the data or the game can hold.
-@@ -364,6 +362,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
+@@ -364,6 +219,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
          case 143: return {"UnityEngine", "CharacterController"};
          case 144: return {"UnityEngine", "CharacterJoint"};
  #endif
@@ -1210,7 +1565,7 @@ index 8284971..dde6bc1 100644
          case 157: return {"UnityEngine", "LightmapSettings"};
          case 165: return {"UnityEngine", "AudioHighPassFilter"};
          case 169: return {"UnityEngine", "AudioLowPassFilter"};
-@@ -392,6 +391,9 @@ EngineClassSpec engine_class_spec(int32_t id) {
+@@ -392,6 +248,9 @@ EngineClassSpec engine_class_spec(int32_t id) {
          case 331: return {"UnityEngine", "SpriteMask"};
          case 156049354: return {"UnityEngine", "Grid"};
          case 483693784: return {"UnityEngine.Tilemaps", "TilemapRenderer"};
@@ -1220,11 +1575,27 @@ index 8284971..dde6bc1 100644
          case 1839735485: return {"UnityEngine.Tilemaps", "Tilemap"};
          default: return {nullptr, nullptr};
      }
+@@ -599,7 +458,6 @@ ser::AssetDatabase& db() {
+ 
+ struct SceneLoadScope::Impl {
+     SceneLoadState state;
+-    StringPoolScope string_pool;
+ };
+ 
+ SceneLoadScope::SceneLoadScope(const ser::SerializedFile* scene_file) : impl_(new Impl()) {
 diff --git a/runtime/assets/managed_fields.cpp b/runtime/assets/managed_fields.cpp
-index e65b0e9..3e41fed 100644
+index e65b0e9..303eb4b 100644
 --- a/runtime/assets/managed_fields.cpp
 +++ b/runtime/assets/managed_fields.cpp
-@@ -46,6 +46,7 @@ enum class Kind : uint8_t {
+@@ -15,6 +15,7 @@
+ #include "core/log.h"
+ #include "core/object.h"
+ #include "core/rect_offset.h"
++#include "player/player.h"
+ #include "scripting/il2cpp_api.h"
+ #include "scripting/managed.h"
+ #include "serialize/asset_db.h"
+@@ -46,6 +47,7 @@ enum class Kind : uint8_t {
      AnimationCurve,  // UnityEngine.AnimationCurve (vector<Keyframe> + pre/post infinity + rotationOrder)
      Gradient,        // UnityEngine.Gradient (8 ColorRGBA keys + 8 ctimes + 8 atimes + mode/colorSpace/counts)
      PropertyName,    // UnityEngine.PropertyName: serialized as a string, held as its int id (core/property_name.h)
@@ -1232,7 +1603,247 @@ index e65b0e9..3e41fed 100644
      Unsupported,     // serialized by Unity, but not by us: stop
  };
  
-@@ -415,6 +416,13 @@ bool natively_serialized(Il2CppClass* k) {
+@@ -59,6 +61,8 @@ struct TypeInfo {
+     const TypeInfo* elem_info = nullptr; // Array / List: cached pre-classified element TypeInfo
+     int elem_stride = 0;                 // Array / List: il2cpp_class_array_element_size(elem)
+     const ClassPlan* sub_plan = nullptr; // Struct / Class: cached ClassPlan for klass
++    bool no_strings = false;             // Array of strings: read past, left null (texts_in_files)
++    bool read_past = false;              // Class: its contents are read past, the object stays as constructed (unused_pad_map)
+     size_t field_off0 = 0;               // List: _items; RectOffset/AnimationCurve: m_Ptr
+     size_t field_off1 = 0;               // List: _size; RectOffset: m_SourceStyle; AnimationCurve: m_RequiresNativeCleanup
+     bool has_field0 = false;
+@@ -263,106 +267,150 @@ bool utf8_equals_utf16(const char* utf8, size_t utf8_len, const uint16_t* u16, i
+ 
+ namespace {
+ 
+-// Scoped open-addressed string interning table for scene loads.
+-// Keys are 64-bit hashes checked directly against the rooted managed UTF-16 buffers, avoiding
+-// C-heap std::string copies during scene loads. Assumes managed code does not mutate System.String
+-// contents in place via unsafe/fixed pointers.
+-struct ScopedStringPool {
+-    struct Slot {
+-        uint64_t hash = 0;
+-        Il2CppString* str = nullptr;
++// One string for each text the serialized fields hold, for the whole run: a game's assets repeat the same IDs, type
++// names and labels by the thousand (Have a Nice Death: 100,000 of 250,000 strings are copies, a tenth of the managed
++// heap). Open addressing over managed arrays, which keep the strings alive; a string's own text is its key. In shards,
++// so that no table is a big block and growing one is short. A dropped text leaves the empty string in its slot, which
++// matches none and is used again. strings_before_collection and strings_after_collection drop
++// the texts nothing else uses. Assumes managed code doesn't write to a System.String in place.
++struct StringTable {
++    static constexpr size_t kShards = 256;
++    static constexpr size_t kLongest = 256;  // bytes; longer texts are hardly ever repeated
++    struct Shard {
++        Il2CppGCHandle handle{};
++        Il2CppArray* array = nullptr;
++        uint32_t capacity = 0, count = 0;  // count: slots in use, those of dropped texts included
+     };
+-
+-    static constexpr size_t kChunkSize = 256;
+-    static constexpr size_t kInitialCapacity = 256;
+-    static constexpr size_t kMaxEntries = 16384;
+-
+-    std::vector<Slot> table;
+-    size_t count = 0;
+-    std::vector<Il2CppGCHandle> chunk_handles;
+-    Il2CppArray* cur_chunk = nullptr;
+-    size_t cur_pos = 0;
+-
+-    ~ScopedStringPool() {
+-        if (il2cpp::il2cpp_gchandle_free) {
+-            for (Il2CppGCHandle h : chunk_handles) il2cpp::il2cpp_gchandle_free(h);
++    platform::Mutex mutex;
++    Shard shards[kShards];
++    std::vector<uintptr_t> hidden;
++
++    static uint32_t fold(uint64_t h) { return uint32_t(h >> 32) ^ uint32_t(h); }
++    static Il2CppString** slots(const Shard& s) { return static_cast<Il2CppString**>(managed::array_data(s.array)); }
++    static void put(const Shard& s, size_t at, Il2CppString* str) {
++        managed::store_ref(reinterpret_cast<Il2CppObject*>(s.array), &slots(s)[at], reinterpret_cast<Il2CppObject*>(str));
++    }
++    static size_t home(uint32_t h, uint32_t capacity) { return size_t((uint64_t(h) * capacity) >> 32); }
++
++    // The hash of a string of the table, from its UTF-16 text: the same as of the UTF-8 it was made from.
++    static uint64_t hash_of(Il2CppString* str) {
++        const auto* c = reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(str));
++        const int32_t n = il2cpp::il2cpp_string_length(str);
++        char utf8[kLongest + 4];
++        size_t k = 0;
++        for (int32_t i = 0; i < n && k < kLongest; i++) {
++            uint32_t cp = c[i];
++            if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n) cp = 0x10000 + ((cp - 0xD800) << 10) + (uint32_t(c[++i]) - 0xDC00);
++            if (cp < 0x80) {
++                utf8[k++] = char(cp);
++            } else if (cp < 0x800) {
++                utf8[k++] = char(0xC0 | (cp >> 6)), utf8[k++] = char(0x80 | (cp & 0x3F));
++            } else if (cp < 0x10000) {
++                utf8[k++] = char(0xE0 | (cp >> 12)), utf8[k++] = char(0x80 | ((cp >> 6) & 0x3F)),
++                utf8[k++] = char(0x80 | (cp & 0x3F));
++            } else {
++                utf8[k++] = char(0xF0 | (cp >> 18)), utf8[k++] = char(0x80 | ((cp >> 12) & 0x3F)),
++                utf8[k++] = char(0x80 | ((cp >> 6) & 0x3F)), utf8[k++] = char(0x80 | (cp & 0x3F));
++            }
+         }
++        return hash_utf8(utf8, k);
+     }
+ 
+-    void rehash(size_t new_cap) {
+-        std::vector<Slot> next(new_cap);
+-        const size_t mask = new_cap - 1;
+-        for (const Slot& s : table) {
+-            if (!s.hash) continue;
+-            size_t idx = size_t(s.hash) & mask;
+-            while (next[idx].hash) idx = (idx + 1) & mask;
+-            next[idx] = s;
+-        }
+-        table = std::move(next);
++    // False when it took a dropped text's slot.
++    static bool insert(const Shard& s, uint32_t h, Il2CppString* str) {
++        size_t at = home(h, s.capacity);
++        while (slots(s)[at] && slots(s)[at] != g.empty_string) at = at + 1 == s.capacity ? 0 : at + 1;
++        const bool fresh = !slots(s)[at];
++        put(s, at, str);
++        return fresh;
++    }
++
++    bool grow(Shard& s) {
++        Shard next;
++        next.capacity = s.capacity ? s.capacity + s.capacity / 2 : 32;
++        next.array = il2cpp::il2cpp_array_new(g.string_class, next.capacity);
++        if (!next.array) return false;
++        next.handle = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(next.array), false);
++        if (!next.handle) return false;
++        for (uint32_t i = 0; i < s.capacity; i++)
++            if (Il2CppString* str = slots(s)[i]; str && str != g.empty_string)
++                next.count += insert(next, fold(hash_of(str)) * uint32_t(kShards), str);
++        if (s.handle) il2cpp::il2cpp_gchandle_free(s.handle);
++        s = next;
++        return true;
+     }
+ 
+     Il2CppString* intern(const char* data, size_t len) {
+-        if (!il2cpp::il2cpp_string_chars || !il2cpp::il2cpp_string_length)
+-            return il2cpp::il2cpp_string_new_len(data, uint32_t(len));
+-        const uint64_t h = hash_utf8(data, len);
+-        if (!table.empty()) {
+-            const size_t mask = table.size() - 1;
+-            size_t idx = size_t(h) & mask;
+-            while (table[idx].hash) {
+-                if (table[idx].hash == h) {
+-                    Il2CppString* cand = table[idx].str;
+-                    if (utf8_equals_utf16(data, len, reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(cand)),
+-                                          il2cpp::il2cpp_string_length(cand))) {
+-                        return cand;
+-                    }
+-                }
+-                idx = (idx + 1) & mask;
+-            }
++        const uint32_t h = fold(hash_utf8(data, len)), in_shard = h * uint32_t(kShards);
++        std::lock_guard<platform::Mutex> lock(mutex);
++        Shard& s = shards[h >> 24];
++        if (s.capacity) {
++            for (size_t at = home(in_shard, s.capacity); Il2CppString* have = slots(s)[at]; at = at + 1 == s.capacity ? 0 : at + 1)
++                if (utf8_equals_utf16(data, len, reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(have)),
++                                      il2cpp::il2cpp_string_length(have)))
++                    return have;
+         }
+         Il2CppString* str = il2cpp::il2cpp_string_new_len(data, uint32_t(len));
+-        if (!str || count >= kMaxEntries || !g.string_class || !il2cpp::il2cpp_array_new ||
+-            !il2cpp::il2cpp_gchandle_new || !il2cpp::il2cpp_gchandle_free) {
++        // Only what comes back from UTF-16 as it was (not malformed UTF-8).
++        if (!str || !utf8_equals_utf16(data, len, reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(str)),
++                                       il2cpp::il2cpp_string_length(str)))
+             return str;
+-        }
+-        // Only pool strings that round-trip cleanly (skips malformed UTF-8 sequences).
+-        if (!utf8_equals_utf16(data, len, reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(str)),
+-                               il2cpp::il2cpp_string_length(str)))
+-            return str;
+-        if (!cur_chunk || cur_pos >= kChunkSize) {
+-            Il2CppArray* next = il2cpp::il2cpp_array_new(g.string_class, kChunkSize);
+-            if (!next) return str;
+-            Il2CppGCHandle gh = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(next), false);
+-            if (!gh) return str;
+-            chunk_handles.push_back(gh);
+-            cur_chunk = next;
+-            cur_pos = 0;
+-        }
+-        auto** elems = static_cast<Il2CppObject**>(managed::array_data(cur_chunk));
+-        managed::store_ref(reinterpret_cast<Il2CppObject*>(cur_chunk), &elems[cur_pos],
+-                           reinterpret_cast<Il2CppObject*>(str));
+-        cur_pos++;
+-        if (table.empty()) {
+-            table.resize(kInitialCapacity);
+-        } else if ((count + 1) * 10 >= table.size() * 7) {
+-            rehash(table.size() * 2);
+-        }
+-        const size_t mask = table.size() - 1;
+-        size_t idx = size_t(h) & mask;
+-        while (table[idx].hash) idx = (idx + 1) & mask;
+-        table[idx] = {h, str};
+-        count++;
++        if ((s.count + 1) * 5 >= s.capacity * 4 && !grow(s)) return str;
++        s.count += insert(s, in_shard, str);
+         return str;
+     }
+ };
+ 
+-thread_local ScopedStringPool* t_string_pool = nullptr;
++StringTable& string_table() {
++    static StringTable* t = new StringTable();
++    return *t;
++}
++
++bool string_table_on() {
++    static const bool on = g.empty_string && il2cpp::il2cpp_string_chars && il2cpp::il2cpp_string_length && il2cpp::il2cpp_array_new &&
++                           il2cpp::il2cpp_gchandle_new && il2cpp::il2cpp_gchandle_free &&
++                           il2cpp::radical_gc_clear_unused_strings && [] {
++                               const char* e = std::getenv("RADICAL_STRING_TABLE");
++                               return !e || std::strcmp(e, "0") != 0;
++                           }();
++    return on;
++}
++
++// I2 Localization's source holds each text in every language. Once the game's patched copy has put each language in a file
++// (pack/passes/ListedStubs.cs, OneLanguage: the marker is the last it writes), it reads the one in use from there.
++bool texts_in_files() {
++    static const bool on = [] {
++        if (!env_switch("RADICAL_ONE_LANGUAGE", true) || player::state.temporary_cache_path.empty()) return false;
++        std::FILE* f = std::fopen((player::state.temporary_cache_path + "/LangSource_ready").c_str(), "rb");
++        if (f) std::fclose(f);
++        RLOG("fields", "translations: %s", f ? "one language, from its file" : "all, as serialized");
++        return f != nullptr;
++    }();
++    return on;
++}
++
++// Rewired describes 170 controllers for each of 30 platforms and input systems, 80,000 objects, and looks only at those of
++// the platform it runs on. It gets Windows' here (Application.platform); the others stay as their constructor leaves them,
++// as for a controller that platform doesn't know.
++bool unused_pad_map(const std::string& class_name, const char* field) {
++    if (class_name != "Rewired.Data.Mapping.HardwareJoystickMap") return false;
++    static const bool on = env_switch("RADICAL_WINDOWS_PAD_MAPS", true) && player::state.platform == 2;
++    static const char* const others[] = {"osx", "linux", "windowsUWP", "fallback_WindowsUWP", "fallback_OSX", "fallback_Linux",
++        "fallback_Linux_PreConfigured", "fallback_Android", "fallback_iOS", "fallback_XBoxOne", "fallback_PS4", "ps5", "fallback_PSM",
++        "fallback_PSVita", "fallback_AmazonFireTV", "webGL", "xboxOne", "gameCore", "ps4", "nintendoSwitch", "stadia", "sdl2_Linux",
++        "sdl2_OSX", "appleGCController"};
++    if (!on) return false;
++    for (const char* o : others)
++        if (std::strcmp(o, field) == 0) return true;
++    return false;
++}
+ 
+ Il2CppString* make_serialized_string(const char* data, size_t len) {
+     if (len == 0) {
+         if (g.empty_string) return g.empty_string;
+         return il2cpp::il2cpp_string_new_len("", 0);
+     }
+-    if (t_string_pool) return t_string_pool->intern(data, len);
++    if (len <= StringTable::kLongest && g.string_class && string_table_on()) return string_table().intern(data, len);
+     return il2cpp::il2cpp_string_new_len(data, uint32_t(len));
+ }
+ 
+@@ -415,6 +463,13 @@ bool natively_serialized(Il2CppClass* k) {
      return false;
  }
  
@@ -1246,7 +1857,7 @@ index e65b0e9..3e41fed 100644
  bool gradient_has_color_space(const ser::SerializedFile* file) {
      if (!file) return true;  // default to Unity 2022.2+ / 6000.x layout
      const std::string& v = file->unity_version();
-@@ -654,6 +662,37 @@ const TypeInfo* element_type_of(Il2CppClass* elem) {
+@@ -654,6 +709,37 @@ const TypeInfo* element_type_of(Il2CppClass* elem) {
      return raw;
  }
  
@@ -1284,7 +1895,7 @@ index e65b0e9..3e41fed 100644
  TypeInfo classify(const Il2CppType* type, bool as_element) {
      int t = il2cpp::il2cpp_type_get_type(type);
      if (t == IL2CPP_TYPE_OBJECT || t == IL2CPP_TYPE_I || t == IL2CPP_TYPE_U || t == IL2CPP_TYPE_PTR ||
-@@ -732,8 +771,7 @@ const ClassPlan& plan_of(Il2CppClass* klass) {
+@@ -732,11 +818,14 @@ const ClassPlan& plan_of(Il2CppClass* klass) {
              if (!visible) continue;
              FieldPlan p{f, il2cpp::il2cpp_field_get_name(f), il2cpp::il2cpp_field_get_offset(f), {}, reference};
              if (reference) {
@@ -1294,7 +1905,14 @@ index e65b0e9..3e41fed 100644
              } else {
                  p.type = classify(il2cpp::il2cpp_field_get_type(f), false);
              }
-@@ -750,6 +788,52 @@ public:
++            if (p.type.kind == Kind::Array && p.type.elem_info && p.type.elem_info->kind == Kind::String &&
++                std::strcmp(p.name, "Languages") == 0 && plan->full_name == "I2.Loc.TermData")
++                p.type.no_strings = texts_in_files();
++            if (p.type.kind == Kind::Class && unused_pad_map(plan->full_name, p.name)) p.type.read_past = true;
+             if (p.type.kind != Kind::Skip) fields.push_back(std::move(p));
+         }
+     }
+@@ -750,6 +839,52 @@ public:
      Reader(const uint8_t* data, size_t size, ser::SerializedFile* file, const FieldReadLabel& label, bool build_summary)
          : r_(data, size), file_(file), label_(label), build_summary_(build_summary) {}
  
@@ -1347,7 +1965,7 @@ index e65b0e9..3e41fed 100644
      ser::ByteReader& r() { return r_; }
      std::string error;
      std::string summary;
-@@ -789,6 +873,22 @@ public:
+@@ -789,6 +924,22 @@ public:
      }
  
  private:
@@ -1370,7 +1988,73 @@ index e65b0e9..3e41fed 100644
      struct PathSeg {
          const char* field = nullptr;
          int32_t index = -1;
-@@ -838,6 +938,16 @@ private:
+@@ -831,6 +982,65 @@ private:
+         return false;
+     }
+ 
++    // As read_fields and read_value, keeping nothing.
++    bool skip_fields(const ClassPlan& plan, int depth) {
++        for (const FieldPlan& f : plan.fields) {
++            push_path({f.name, -1});
++            const bool ok = skip_value(f.type, depth);
++            if (ok) r_.align(4);
++            const bool in_data = ok && (r_.ok() || fail("ran past the end of the data"));
++            pop_path();
++            if (!in_data) return false;
++        }
++        return true;
++    }
++    bool skip_value(const TypeInfo& ti, int depth) {
++        const char* sdata = nullptr;
++        uint32_t slen = 0;
++        switch (ti.kind) {
++            case Kind::Skip:
++                return true;
++            case Kind::Primitive:
++            case Kind::PlainStruct:
++                r_.skip(size_t(ti.size));
++                return true;
++            case Kind::String:
++            case Kind::PropertyName:
++                return r_.aligned_string_view(sdata, slen) || fail("bad string");
++            case Kind::ObjectRef:
++                r_.skip(12);
++                return true;
++            case Kind::RectOffset:
++                r_.skip(16);
++                return true;
++            case Kind::AnimationCurve: {
++                const int32_t keys = r_.i32();
++                if (!r_.ok() || keys < 0 || keys > (1 << 20)) return fail("bad AnimationCurve key count " + std::to_string(keys));
++                r_.skip(size_t(keys) * sizeof(NativeKeyframe) + 12);
++                return true;
++            }
++            case Kind::Struct:
++            case Kind::Class:
++                return depth >= kMaxDepth || skip_fields(ti.sub_plan ? *ti.sub_plan : plan_of(ti.klass), depth + 1);
++            case Kind::Array:
++            case Kind::List: {
++                const int32_t count = r_.i32();
++                if (!r_.ok() || count < 0 || count > (1 << 24)) return fail("bad element count " + std::to_string(count));
++                const TypeInfo& et = *ti.elem_info;
++                if (et.kind == Kind::Primitive || et.kind == Kind::PlainStruct) {
++                    r_.skip(size_t(count) * size_t(et.size));
++                } else {
++                    for (int32_t i = 0; i < count; i++)
++                        if (!skip_value(et, depth) || !r_.ok()) return fail("ran past the end of the data", "[]");
++                }
++                r_.align(4);
++                return true;
++            }
++            default:
++                return fail("a type that can't be read past: " + managed::class_full_name(ti.klass));
++        }
++    }
++
+     // Reads one value of type ti into `slot` (the field or element storage).
+     bool read_value(const TypeInfo& ti, uint8_t* slot, Il2CppObject* holder, int depth, std::string* text) {
+         switch (ti.kind) {
+@@ -838,6 +1048,16 @@ private:
                  return true;
              case Kind::Unsupported:
                  return fail("unsupported type " + (ti.why.empty() ? managed::class_full_name(ti.klass) : ti.why));
@@ -1387,7 +2071,15 @@ index e65b0e9..3e41fed 100644
              case Kind::Primitive: {
                  if (!r_.bytes(slot, size_t(ti.size))) return fail("ran past the end of the data");
                  if (ti.is_bool) slot[0] = slot[0] ? 1 : 0;
-@@ -1058,6 +1168,7 @@ private:
+@@ -922,6 +1142,7 @@ private:
+                 if (!obj) return fail("cannot create " + sub.full_name);
+                 managed::store_ref(holder, slot, obj);
+                 if (text) *text = sub.full_name + "{...}";
++                if (ti.read_past) return skip_fields(sub, depth + 1);
+                 if (!read_fields(sub, reinterpret_cast<uint8_t*>(obj), obj, depth + 1)) return false;
+                 if (sub.after_deserialize)
+                     managed::invoke(sub.after_deserialize, obj, nullptr,
+@@ -1058,6 +1279,7 @@ private:
              }
              case Kind::Array:
              case Kind::List: {
@@ -1395,7 +2087,21 @@ index e65b0e9..3e41fed 100644
                  int32_t count = r_.i32();
                  // Every serialized element takes at least a byte, except structs without
                  // serialized fields; the cap only guards the allocation against bad data.
-@@ -1203,7 +1314,7 @@ FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const
+@@ -1131,6 +1353,13 @@ private:
+                 for (int32_t i = 0; i < count; i++) data[i] = data[i] ? 1 : 0;
+             return true;
+         }
++        if (container.no_strings) {
++            const char* sdata = nullptr;
++            uint32_t slen = 0;
++            for (int32_t i = 0; i < count; i++)
++                if (!r_.aligned_string_view(sdata, slen)) return fail("bad string", "[]");
++            return true;
++        }
+         for (int32_t i = 0; i < count; i++) {
+             push_path({nullptr, i});
+             bool ok = read_value(et, data + size_t(i) * size_t(stride), holder, depth, nullptr);
+@@ -1203,7 +1432,7 @@ FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const
      const ClassPlan& plan = plan_of(klass);
      FieldReadResult res;
      Reader rd(data, size, file, label, build_summary);
@@ -1404,7 +2110,7 @@ index e65b0e9..3e41fed 100644
      res.consumed = rd.r().pos();
      res.fields = rd.top_fields;
      res.summary = std::move(rd.summary);
-@@ -1245,11 +1356,49 @@ public:
+@@ -1245,11 +1474,49 @@ public:
          }
      }
  
@@ -1454,7 +2160,7 @@ index e65b0e9..3e41fed 100644
              case Kind::Primitive:
              case Kind::PlainStruct:
              case Kind::PropertyName:
-@@ -1489,6 +1638,7 @@ private:
+@@ -1489,6 +1756,7 @@ private:
                  scan_fields(sub, slot - g.object_header, depth + 1);
                  return;
              }
@@ -1462,7 +2168,7 @@ index e65b0e9..3e41fed 100644
              case Kind::Class: {
                  if (depth >= kMaxDepth) return;
                  Il2CppObject* obj = *reinterpret_cast<Il2CppObject* const*>(slot);
-@@ -1622,6 +1772,8 @@ bool plan_may_cycle_to_self(const ClassPlan* root) {
+@@ -1622,6 +1890,8 @@ bool plan_may_cycle_to_self(const ClassPlan* root) {
                  return false;
              };
              switch (ti.kind) {
@@ -1471,7 +2177,7 @@ index e65b0e9..3e41fed 100644
                  case Kind::Struct: {
                      const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
                      if (follow(sub, true)) return true;
-@@ -1637,6 +1789,7 @@ bool plan_may_cycle_to_self(const ClassPlan* root) {
+@@ -1637,6 +1907,7 @@ bool plan_may_cycle_to_self(const ClassPlan* root) {
                      if (!ti.elem_info || ti.elem_stride <= 0) break;
                      if (ti.kind == Kind::List && (!ti.has_field0 || !ti.has_field1)) break;
                      const TypeInfo& et = *ti.elem_info;
@@ -1479,7 +2185,7 @@ index e65b0e9..3e41fed 100644
                      if (et.kind == Kind::Struct) {
                          const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
                          if (follow(sub, true)) return true;
-@@ -1669,6 +1822,7 @@ bool plan_static_may_reach_ref(const ClassPlan* root) {
+@@ -1669,6 +1940,7 @@ bool plan_static_may_reach_ref(const ClassPlan* root) {
              const TypeInfo& ti = f.type;
              switch (ti.kind) {
                  case Kind::ObjectRef:
@@ -1487,7 +2193,7 @@ index e65b0e9..3e41fed 100644
                      return true;
                  case Kind::Struct: {
                      const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
-@@ -1686,7 +1840,7 @@ bool plan_static_may_reach_ref(const ClassPlan* root) {
+@@ -1686,7 +1958,7 @@ bool plan_static_may_reach_ref(const ClassPlan* root) {
                      if (!ti.elem_info || ti.elem_stride <= 0) break;
                      if (ti.kind == Kind::List && (!ti.has_field0 || !ti.has_field1)) break;
                      const TypeInfo& et = *ti.elem_info;
@@ -1496,7 +2202,7 @@ index e65b0e9..3e41fed 100644
                      if (et.kind == Kind::Struct) {
                          const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
                          if (visited.insert(sub).second) stack.push_back(sub);
-@@ -1722,10 +1876,11 @@ void flatten_ref_scan_fields(const ClassPlan& cur, ptrdiff_t base_offset, int st
+@@ -1722,10 +1994,11 @@ void flatten_ref_scan_fields(const ClassPlan& cur, ptrdiff_t base_offset, int st
                  flatten_ref_scan_fields(*sub, field_off - ptrdiff_t(g.object_header), struct_depth + 1, out);
                  break;
              }
@@ -1509,7 +2215,7 @@ index e65b0e9..3e41fed 100644
                  const bool sub_has_refs = plan_static_may_reach_ref(sub);
                  if (sealed && !sub_has_refs) break;
                  ComplexRefSlot slot;
-@@ -1763,10 +1918,10 @@ void flatten_ref_scan_fields(const ClassPlan& cur, ptrdiff_t base_offset, int st
+@@ -1763,10 +2036,10 @@ void flatten_ref_scan_fields(const ClassPlan& cur, ptrdiff_t base_offset, int st
                      slot.op = is_list_kind ? ComplexRefSlot::Op::ListStruct : ComplexRefSlot::Op::ArrayStruct;
                      slot.sub_plan = sub;
                      out.complex_refs.push_back(slot);
@@ -1522,7 +2228,7 @@ index e65b0e9..3e41fed 100644
                      const bool sub_has_refs = plan_static_may_reach_ref(sub);
                      if (sealed && !sub_has_refs) break;
                      slot.op = is_list_kind ? ComplexRefSlot::Op::ListClass : ComplexRefSlot::Op::ArrayClass;
-@@ -1806,7 +1961,9 @@ struct FastVisitedSet {
+@@ -1806,7 +2079,9 @@ struct FastVisitedSet {
      static constexpr size_t kInlineCap = 8;
      Entry inline_entries[kInlineCap];
      size_t inline_used = 0;
@@ -1533,7 +2239,7 @@ index e65b0e9..3e41fed 100644
      size_t used = 0;
  
      static size_t hash_ptr(const void* p) {
-@@ -1816,21 +1973,24 @@ struct FastVisitedSet {
+@@ -1816,21 +2091,24 @@ struct FastVisitedSet {
      }
  
      void rehash(size_t next_cap) {
@@ -1566,7 +2272,7 @@ index e65b0e9..3e41fed 100644
      }
  
      // Returns true if `ptr` has not yet been scanned at <= `depth`, and records `depth`.
-@@ -1855,17 +2015,18 @@ struct FastVisitedSet {
+@@ -1855,17 +2133,18 @@ struct FastVisitedSet {
          if ((used + 1) * 10 > slots.size() * 7) rehash(slots.size() * 2);
          const size_t mask = slots.size() - 1;
          size_t idx = hash_ptr(ptr) & mask;
@@ -1590,7 +2296,7 @@ index e65b0e9..3e41fed 100644
          used++;
          return true;
      }
-@@ -2147,6 +2308,7 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
+@@ -2147,6 +2426,7 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
      }
      Cloner cloner(remap);
      cloner.clone_fields(plan, reinterpret_cast<uint8_t*>(src), reinterpret_cast<uint8_t*>(dst), dst, 0);
@@ -1598,8 +2304,60 @@ index e65b0e9..3e41fed 100644
      if (plan.after_deserialize) {
          if (plan.is_unity_object && !object_from_ptr(managed::cached_ptr(dst))) return;
          managed::invoke(plan.after_deserialize, dst, nullptr, plan.after_deserialize_what.c_str());
+@@ -2164,23 +2444,36 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
+     clone_managed_fields(src, dst, klass, flat);
+ }
+ 
+-struct StringPoolScope::Impl {
+-    ScopedStringPool pool;
+-    ScopedStringPool* prev = nullptr;
+-};
+-
+-StringPoolScope::StringPoolScope() {
+-    if (t_string_pool) return;  // reuse outer scope
+-    init_globals();
+-    impl_ = new Impl();
+-    impl_->prev = t_string_pool;
+-    t_string_pool = &impl_->pool;
++// The table's lock is held from one call to the other: nothing may look a string up in between.
++void strings_before_collection() {
++    if (!g.string_class || !string_table_on()) return;
++    StringTable& t = string_table();
++    t.mutex.lock();
++    size_t slots = 0;
++    for (const StringTable::Shard& s : t.shards) slots += s.capacity;
++    t.hidden.assign(slots, 0);
++    size_t at = 0;
++    for (const StringTable::Shard& s : t.shards)
++        for (uint32_t i = 0; i < s.capacity; i++, at++) {
++            Il2CppString* str = StringTable::slots(s)[i];
++            if (!str || str == g.empty_string) continue;
++            t.hidden[at] = ~reinterpret_cast<uintptr_t>(str);
++            StringTable::put(s, i, g.empty_string);
++        }
+ }
+ 
+-StringPoolScope::~StringPoolScope() {
+-    if (!impl_) return;
+-    t_string_pool = impl_->prev;
+-    delete impl_;
++void strings_after_collection() {
++    if (!g.string_class || !string_table_on()) return;
++    StringTable& t = string_table();
++    size_t before = 0, kept = 0, at = 0;
++    for (const uintptr_t h : t.hidden) before += h != 0;
++    il2cpp::radical_gc_clear_unused_strings(t.hidden.data(), t.hidden.size());
++    for (const StringTable::Shard& s : t.shards)
++        for (uint32_t i = 0; i < s.capacity; i++, at++)
++            if (t.hidden[at]) StringTable::put(s, i, reinterpret_cast<Il2CppString*>(~t.hidden[at])), kept++;
++    RLOG("assets", "serialized strings: %zu texts, %zu more dropped as unused; %zu slots", kept, before - kept, t.hidden.size());
++    std::vector<uintptr_t>().swap(t.hidden);
++    t.mutex.unlock();
+ }
+ 
+ }  // namespace radical::assets
 diff --git a/runtime/assets/managed_fields.h b/runtime/assets/managed_fields.h
-index 19e6f4b..f821f2f 100644
+index 19e6f4b..93a1220 100644
 --- a/runtime/assets/managed_fields.h
 +++ b/runtime/assets/managed_fields.h
 @@ -11,8 +11,9 @@
@@ -1613,6 +2371,33 @@ index 19e6f4b..f821f2f 100644
  // line, and the fields after keep the values the constructor gave them.
  #pragma once
  
+@@ -176,21 +177,10 @@ void collect_managed_object_refs(Il2CppObject* obj, Il2CppClass* klass, std::vec
+ // Returns false on invalid UTF-8 or mismatch.
+ bool utf8_equals_utf16(const char* utf8, size_t utf8_len, const uint16_t* u16, int32_t u16_len);
+ 
+-// Scoped deduplication pool for serialized strings read by read_managed_fields() on the current
+-// thread (for example across a SceneLoadScope). Assumes managed code does not mutate System.String
+-// contents in place via unsafe/fixed pointers. Pooled strings are rooted in lazily allocated
+-// managed string[] chunks for the scope's lifetime and released on destruction so no permanent GC
+-// roots or C-heap tables remain after loading finishes.
+-class StringPoolScope {
+-public:
+-    StringPoolScope();
+-    ~StringPoolScope();
+-    StringPoolScope(const StringPoolScope&) = delete;
+-    StringPoolScope& operator=(const StringPoolScope&) = delete;
+-
+-private:
+-    struct Impl;
+-    Impl* impl_ = nullptr;
+-};
++// Around a full collection: serialized fields share one string for each text (RADICAL_STRING_TABLE=0: a string each), and
++// between these two calls the table that keeps them holds none, so the collection finds which are no longer used. Texts
++// that are not used elsewhere are then dropped. Call both, on one thread, reading no fields in between.
++void strings_before_collection();
++void strings_after_collection();
+ 
+ }  // namespace radical::assets
 diff --git a/runtime/assets/scene.cpp b/runtime/assets/scene.cpp
 index 394156c..14f5830 100644
 --- a/runtime/assets/scene.cpp
@@ -4386,10 +5171,18 @@ index a4909f7..e07ba27 100644
  #else
      std::fwrite(bytes, 1, byteCount, stream == DN2CPP_PAL_CONSOLE_ERR ? stderr : stdout);
 diff --git a/runtime/dn2cpp/dn2cpp_radical.cpp b/runtime/dn2cpp/dn2cpp_radical.cpp
-index b51fe73..9cd0aed 100644
+index b51fe73..8a12c18 100644
 --- a/runtime/dn2cpp/dn2cpp_radical.cpp
 +++ b/runtime/dn2cpp/dn2cpp_radical.cpp
-@@ -22,6 +22,7 @@
+@@ -13,6 +13,7 @@
+ #include <cstring>
+ #include <deque>
+ #include <memory>
++#include <map>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -22,6 +23,7 @@
  
  #ifdef DN2CPP_USE_BOEHM_GC
  #include <gc.h>
@@ -4397,7 +5190,7 @@ index b51fe73..9cd0aed 100644
  #endif
  
  #if defined(_WIN32)
-@@ -37,6 +38,9 @@
+@@ -37,6 +39,9 @@
  #include <psp2/kernel/threadmgr.h>
  #else
  #include <dlfcn.h>
@@ -4407,7 +5200,7 @@ index b51fe73..9cd0aed 100644
  #endif
  
  // The GC's mode: Boehm's incremental mode (dn2cpp's generated code and runtime barrier every reference store into the
-@@ -1817,6 +1821,15 @@ Il2CppString* string_from_utf8_fast(const char* str, size_t len) {
+@@ -1817,6 +1822,15 @@ Il2CppString* string_from_utf8_fast(const char* str, size_t len) {
          }
          return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(buf, static_cast<int32_t>(out)));
      }
@@ -4423,7 +5216,7 @@ index b51fe73..9cd0aed 100644
      auto u16 = utf8_to_utf16(str, len);
      return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
  }
-@@ -1832,6 +1845,13 @@ RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_len(const char* str, uint3
+@@ -1832,6 +1846,13 @@ RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_len(const char* str, uint3
      return string_from_utf8_fast(str, length);
  }
  
@@ -4437,7 +5230,7 @@ index b51fe73..9cd0aed 100644
  RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_utf16(const Il2CppChar* text, int32_t len) {
      if (!text || len <= 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_literal(u"", 0));
      return reinterpret_cast<Il2CppString*>(
-@@ -1925,6 +1945,10 @@ RADICAL_DN2CPP_EXPORT uint32_t il2cpp_array_length(Il2CppArray* array) {
+@@ -1925,6 +1946,10 @@ RADICAL_DN2CPP_EXPORT uint32_t il2cpp_array_length(Il2CppArray* array) {
      return static_cast<uint32_t>(dn2cpp_array_length_dyn(reinterpret_cast<Dn2CppObject*>(array)));
  }
  
@@ -4448,7 +5241,7 @@ index b51fe73..9cd0aed 100644
  RADICAL_DN2CPP_EXPORT void* il2cpp_array_data_ptr(Il2CppArray* array) {
      return dn2cpp_pinned_data_addr(reinterpret_cast<Dn2CppObject*>(array));
  }
-@@ -2114,6 +2138,87 @@ RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_used_size() {
+@@ -2114,6 +2139,147 @@ RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_used_size() {
      return (h > f) ? (h - f) : 0;
  }
  
@@ -4528,10 +5321,70 @@ index b51fe73..9cd0aed 100644
 +    std::FILE* f = std::fopen(path, "wb");
 +    if (!f) return false;
 +    for (const auto& [name, row] : sorted) std::fprintf(f, "%zu\t%zu\t%s\n", row.bytes, row.count, name.c_str());
++    // What the types hide: strings and arrays that are equal byte for byte, empty lists, and blocks with no type by size.
++    std::unordered_map<std::string, std::pair<size_t, size_t>> same;  // type and content: count, bytes
++    std::map<std::pair<size_t, bool>, std::pair<size_t, size_t>> untyped;
++    for (const auto& [obj, bytes] : objects) {
++        const void* type = bytes >= sizeof(void*) ? *static_cast<const void* const*>(obj) : nullptr;
++        const auto it = census.rows.find(type);
++        const std::string& name = it->second.name;
++        if (name == "?") {
++            auto& u = untyped[{bytes, GC_get_kind_and_size(obj, nullptr) == 0}];
++            u.first++, u.second += bytes;
++        } else if (bytes < 65536 && (name == "System.String" || (name.size() > 2 && name.compare(name.size() - 2, 2, "[]") == 0))) {
++            const auto* str = static_cast<const Dn2CppString*>(obj);
++            const bool text = name == "System.String";
++            const size_t chars = text && str->chars && GC_base(const_cast<char16_t*>(str->chars)) == str->chars ? GC_size(str->chars) : 0;
++            auto& e = same[name + '\n' + (text ? std::string(reinterpret_cast<const char*>(str->chars), size_t(str->length) * 2)
++                                               : std::string(static_cast<const char*>(obj), bytes))];
++            e.first++, e.second += bytes + chars;
++        }
++    }
++    std::map<std::string, std::pair<size_t, size_t>> twice;  // by type: copies beyond the first
++    std::vector<std::pair<size_t, std::string>> top;
++    for (const auto& [key, e] : same) {
++        if (e.first < 2) continue;
++        const size_t extra = e.second - e.second / e.first;
++        auto& t = twice[key.substr(0, key.find('\n'))];
++        t.first += e.first - 1, t.second += extra;
++        if (key.compare(0, 14, "System.String\n") == 0) {
++            const auto* chars = key.data() + 14;
++            std::string text;
++            for (size_t i = 0; i + 1 < key.size() - 14 && i < 120; i += 2) text += !chars[i + 1] && chars[i] >= 32 ? chars[i] : '.';
++            top.emplace_back(extra, std::to_string(e.first) + " x '" + text + "'");
++        }
++    }
++    for (const auto& [name, t] : twice) std::fprintf(f, "copies\t%zu\t%zu\t%s\n", t.second, t.first, name.c_str());
++    std::sort(top.rbegin(), top.rend());
++    for (size_t i = 0; i < top.size() && i < 60; i++) std::fprintf(f, "string\t%zu\t%s\n", top[i].first, top[i].second.c_str());
++    for (const auto& [k, u] : untyped)
++        if (u.second > 100000) std::fprintf(f, "untyped\t%zu\t%zu\tof %zu bytes%s\n", u.second, u.first, k.first, k.second ? ", no pointers" : "");
 +    std::fclose(f);
 +    return true;
 +}
 +#endif
++
++// Strings kept only by `hidden` since before the last full collection: each entry is the complement of a string's
++// address, so the GC doesn't see it. Clears those the collection found unused. An entry left is safe to use again: a
++// marked block isn't freed before another collection ends, and one taken by something else meanwhile isn't a string's
++// (or is another string, whole or being written: whoever looks it up compares its text).
++RADICAL_DN2CPP_EXPORT void radical_gc_clear_unused_strings(uintptr_t* hidden, size_t count) {
++#ifdef DN2CPP_USE_BOEHM_GC
++    struct Call { uintptr_t* hidden; size_t count; } call{hidden, count};
++    GC_call_with_alloc_lock([](void* data) -> void* {
++        const Call& c = *static_cast<const Call*>(data);
++        for (size_t i = 0; i < c.count; i++) {
++            if (!c.hidden[i]) continue;
++            void* const p = reinterpret_cast<void*>(~c.hidden[i]);
++            if (GC_base(p) != p || !GC_is_marked(p) || static_cast<const Dn2CppObject*>(p)->type != &dn2cpp_string_type)
++                c.hidden[i] = 0;
++        }
++        return nullptr;
++    }, &call);
++#else
++    std::memset(hidden, 0, count * sizeof *hidden);
++#endif
++}
 +
  RADICAL_DN2CPP_EXPORT void* il2cpp_gc_alloc_fixed(size_t size) {
      if (size == 0) size = 1;
@@ -8785,7 +9638,7 @@ index 89180c0..2f9359d 100644
      // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE / RADICAL_GC_SLICE_MS overrides it, so
      // runtime changes to GarbageCollector.incrementalTimeSliceNanoseconds take effect.
 diff --git a/runtime/scripting/il2cpp_api.h b/runtime/scripting/il2cpp_api.h
-index c65519c..9d0ef8a 100644
+index c65519c..b09779d 100644
 --- a/runtime/scripting/il2cpp_api.h
 +++ b/runtime/scripting/il2cpp_api.h
 @@ -160,6 +160,7 @@ enum Il2CppTypeEnum : int {
@@ -8804,7 +9657,7 @@ index c65519c..9d0ef8a 100644
      /* optional backend hook (dn2cpp): the attributes of one type a class declares, constructing  */ \
      /* only those; null when the lookup failed (runtime/scripting/managed, for RequireComponent)    */ \
      X(Il2CppArray*, radical_custom_attrs_of_type, (Il2CppClass* klass, Il2CppClass* attr_class), false) \
-@@ -188,6 +190,7 @@ enum Il2CppTypeEnum : int {
+@@ -188,11 +190,14 @@ enum Il2CppTypeEnum : int {
      X(bool, radical_method_invokable, (const MethodInfo* method), false)                             \
      /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
      X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)                                     \
@@ -8812,6 +9665,36 @@ index c65519c..9d0ef8a 100644
      /* optional backend hook (dn2cpp): where the runtime's own diagnostic lines go (level 0 info, */ \
      /* 1 warning), such as a failed array type check; a shipped libil2cpp has none                */ \
      X(void, radical_set_diag_sink, (void (*sink)(int32_t level, const char* line)), false)           \
+     /* optional backend hook (dn2cpp): set Boehm GC_rate (returns previous rate; <=0 queries only) */ \
+     X(int32_t, radical_gc_set_rate, (int32_t rate), false)                                           \
++    /* optional backend hook (dn2cpp): runtime/assets/managed_fields, the table of serialized strings */ \
++    X(void, radical_gc_clear_unused_strings, (uintptr_t* hidden, size_t count), false)               \
+     /* optional backend hooks (dn2cpp): direct void(self) entry point for zero-arg reference-type */ \
+     /* instance methods whose .cctor has already completed, plus a minimal try/catch caller for   */ \
+     /* the already-registered main thread (returns any thrown Il2CppException*, else nullptr)      */ \
+diff --git a/runtime/scripting/managed.cpp b/runtime/scripting/managed.cpp
+index 663efaf..b4027d5 100644
+--- a/runtime/scripting/managed.cpp
++++ b/runtime/scripting/managed.cpp
+@@ -14,6 +14,7 @@
+ #include "core/profile.h"
+ #include "scripting/icalls.h"
+ #include "scripting/worker_log_queue.h"
++#include "assets/managed_fields.h"
+ #include "core/mutex.h"
+ 
+ namespace radical::managed {
+@@ -757,8 +758,10 @@ bool probe_wrappers_for_unload(const std::vector<Object*>& candidates, std::vect
+     demote_wrappers_to_weak(candidates, probes, survived_out);
+     if (probes.empty()) return true;
+ 
++    assets::strings_before_collection();
+     scrub_stack_for_gc();
+     il2cpp::il2cpp_gc_collect(0);
++    assets::strings_after_collection();
+ 
+     for (const WeakProbe& p : probes) {
+         Il2CppObject* survived = il2cpp::il2cpp_gchandle_get_target(p.weak_handle);
 diff --git a/runtime/serialize/asset_db.cpp b/runtime/serialize/asset_db.cpp
 index 4a76b0a..eb2ac55 100644
 --- a/runtime/serialize/asset_db.cpp
@@ -9897,6 +10780,82 @@ index 07f5aea..cda5962 100644
          return nullptr;
      }
  
+diff --git a/tests/assets/asset_tables_test.cpp b/tests/assets/asset_tables_test.cpp
+new file mode 100644
+index 0000000..71c28a6
+--- /dev/null
++++ b/tests/assets/asset_tables_test.cpp
+@@ -0,0 +1,70 @@
++// The loaded assets' tables against std::unordered_map, through growth, removal and reuse.
++#include "assets/asset_tables.h"
++
++#include <cstdio>
++#include <map>
++#include <random>
++#include <unordered_map>
++
++using namespace radical;
++
++static int failures = 0;
++#define CHECK(c) \
++    do { \
++        if (!(c) && failures++ < 10) std::printf("FAIL line %d: %s\n", __LINE__, #c); \
++    } while (0)
++
++template<class T>
++static T* fake(uint64_t n) {
++    return reinterpret_cast<T*>(uintptr_t(0x10000 + n * 16));
++}
++
++int main() {
++    std::mt19937_64 rng(7);
++    assets::AssetCache cache;
++    assets::OriginTable origin;
++    std::map<std::pair<uint64_t, int64_t>, uint64_t> want;
++    std::unordered_map<uint64_t, std::pair<uint64_t, int64_t>> of;
++    uint64_t next = 1;
++    auto path_id = [&](uint64_t n) { return n % 3 ? int64_t(n % 40000) : int64_t(n * 0x9E3779B97F4A7C15ull); };
++    size_t most = 0;
++    for (int step = 0; step < 900000; step++) {
++        const uint64_t file = rng() % 40;
++        const int64_t id = path_id(rng() % 60000);
++        const auto key = std::make_pair(file, id);
++        const auto it = want.find(key);
++        Object** found = cache.find(fake<serialize::SerializedFile>(file), id);
++        CHECK((found != nullptr) == (it != want.end()));
++        if (found && it != want.end()) CHECK(*found == fake<Object>(it->second));
++        const bool shrink = (step / 150000) % 2;
++        if (it == want.end() && !(shrink && rng() % 4)) {
++            const uint64_t o = next++;
++            cache.upsert(fake<serialize::SerializedFile>(file), id) = fake<Object>(o);
++            serialize::ObjectHandle h;
++            h.file = fake<serialize::SerializedFile>(file);
++            origin.insert_or_assign(fake<Object>(o), h);
++            want[key] = o;
++            of[o] = key;
++        } else if (it != want.end() && (shrink || rng() % 3 == 0)) {
++            const uint64_t o = it->second;
++            cache.erase_if_matches(fake<serialize::SerializedFile>(file), id, fake<Object>(o + 1));  // another's: stays
++            CHECK(cache.find(fake<serialize::SerializedFile>(file), id));
++            cache.erase_if_matches(fake<serialize::SerializedFile>(file), id, fake<Object>(o));
++            serialize::ObjectHandle h;
++            CHECK(origin.erase(fake<Object>(o), h) && h.file == fake<serialize::SerializedFile>(file));
++            CHECK(!origin.erase(fake<Object>(o), h));
++            want.erase(it);
++            of.erase(o);
++        }
++        most = std::max(most, want.size());
++    }
++    CHECK(cache.table.size() == want.size() && origin.table.size() == want.size());
++    for (const auto& [key, o] : want) {
++        Object** f = cache.find(fake<serialize::SerializedFile>(key.first), key.second);
++        CHECK(f && *f == fake<Object>(o));
++        CHECK(origin.find(fake<Object>(o)).file == fake<serialize::SerializedFile>(key.first));
++    }
++    CHECK(!cache.find(nullptr, 1) && !origin.find(nullptr).file);
++    std::printf("%zu entries at most, %zu at the end, %d failures\n", most, want.size(), failures);
++    return failures != 0;
++}
 diff --git a/tests/core/vita_heap_test.cpp b/tests/core/vita_heap_test.cpp
 index e7e02a1..2ee17dd 100644
 --- a/tests/core/vita_heap_test.cpp
