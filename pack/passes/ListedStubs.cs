@@ -25,7 +25,7 @@ static class ListedStubs
             }
         }
         return n + CoachTries(module, log) + MouseWhenPresent(module, log) + CoachStops(module, log) + OneLanguage(module, log) + SaveIndex(module, log) + Listeners(module, log)
-            + DelayedActions(module, log) + TextScratch(module, log) + UnusedShops(module, log);
+            + DelayedActions(module, log) + TextScratch(module, log) + UnusedShops(module, log) + OtherSlots(module, log);
     }
 
     // The tutorial's coach draws a line at random until it finds one he hasn't said, up to 500 times in one frame. Once
@@ -327,6 +327,49 @@ static class ListedStubs
             if (i.Operand == (object)at) i.Operand = code[0];
         var il = m.Body.GetILProcessor();
         foreach (var i in code) il.InsertBefore(at, i);
+    }
+
+    // A save writes every slot of the player's into memory again, also those not being played, which nothing changes: a
+    // sixth of a second each on the Vita, as a level starts. What was last made of such a slot is kept instead. The slot
+    // being played is a new object at each save, so it is always written.
+    static int OtherSlots(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition type = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "SaveDataContainer");
+        if (type == null) return 0;
+        TypeDefinition entry = type.NestedTypes.First(t => t.Name == "SaveData"), slot = AssemblyRefs.AllTypes(module.Types).First(t => t.FullName == "SaveSlotData");
+        FieldDefinition entries = type.Fields.First(f => f.Name == "dataArray"), bytes = entry.Fields.First(f => f.Name == "data");
+        MethodReference current = slot.Methods.First(x => x.Name == "get_IsCurrentSlotSave");
+        var m = type.Methods.First(x => x.Name == "WriteData");
+        var calls = m.Body.Instructions.Select(x => x.Operand as MethodReference).Where(r => r != null).ToList();
+        MethodReference count = calls.First(r => r.Name == "get_Count"), item = calls.First(r => r.Name == "get_Item");
+        var kept = new FieldDefinition("radicalKept", FieldAttributes.Public | FieldAttributes.NotSerialized, module.TypeSystem.Object);
+        entry.Fields.Add(kept);
+        LongBranches(m);
+        var il = m.Body.GetILProcessor();
+        // Once it is written: dataArray[index].radicalKept = o is SaveSlotData && !((SaveSlotData)o).IsCurrentSlotSave ? o : null;
+        var after = m.Body.Instructions.Last(x => x.OpCode == Mono.Cecil.Cil.OpCodes.Stfld && ((FieldReference)x.Operand).FullName == bytes.FullName).Next;
+        var none = il.Create(Mono.Cecil.Cil.OpCodes.Ldnull);
+        var set = il.Create(Mono.Cecil.Cil.OpCodes.Stfld, kept);
+        foreach (var i in new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, item),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Isinst, slot), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, none),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Castclass, slot), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, current), il.Create(Mono.Cecil.Cil.OpCodes.Brtrue, none),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Br, set), none, set })
+            il.InsertBefore(after, i);
+        // First: if (index < dataArray.Count && dataArray[index] != null && o != null && dataArray[index].radicalKept == o
+        //     && !((SaveSlotData)o).IsCurrentSlotSave) return;
+        var first = m.Body.Instructions[0];
+        foreach (var i in new[] {
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, first),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count), il.Create(Mono.Cecil.Cil.OpCodes.Bge, first),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, item), il.Create(Mono.Cecil.Cil.OpCodes.Brfalse, first),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, entries), il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_1), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, item), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, kept),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Bne_Un, first),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_2), il.Create(Mono.Cecil.Cil.OpCodes.Castclass, slot), il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, current), il.Create(Mono.Cecil.Cil.OpCodes.Brtrue, first),
+            il.Create(Mono.Cecil.Cil.OpCodes.Ret) })
+            il.InsertBefore(first, i);
+        log.Add("SAVE keeps the slots not being played in " + m.FullName);
+        return 1;
     }
 
     // A save names each quest, dialog and so on by its id, found by going through the whole list of them, asking each for
