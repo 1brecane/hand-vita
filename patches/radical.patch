@@ -23,7 +23,7 @@ index caeec64..7382010 100644
  | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 verification when loading from a texture substitution pack (`open_for_data`). Default is off for bound packs (staged data carrying `radical-textures.required`, whose manifest SHA-256 and container sizes are verified at open) and on for unbound packs. Set to `1` to force per-texture stored-byte SHA-256 checks on bound packs, or `0` to skip them on unbound packs. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
  | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader discovery and warm-up during scene loading. The renderer stops preallocating post-effect render textures and releases temporary targets after more than 15 idle frames (`trim_temporary_pool`). On Vita it also disables lazy shader program layout. | `runtime/render/shader.cpp` (`shader_prewarm_postfx_enabled`) |
 diff --git a/docs/run-harness.md b/docs/run-harness.md
-index eefd0bf..0afb9a0 100644
+index eefd0bf..607ab9e 100644
 --- a/docs/run-harness.md
 +++ b/docs/run-harness.md
 @@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
@@ -34,7 +34,7 @@ index eefd0bf..0afb9a0 100644
  | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
  | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
  | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
-@@ -43,6 +44,12 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -43,6 +44,13 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
@@ -42,12 +42,13 @@ index eefd0bf..0afb9a0 100644
 +| `RADICAL_PROFILE_HITCH_MS=<ms>` (with `RADICAL_PROFILE=1`) | one `I profile hitch` line for each frame of at least that long and under a second: the seven scopes with the most self time | `runtime/core/profile.cpp` |
 +| `RADICAL_ONE_LANGUAGE=0` | reads I2 Localization's texts in every language even when the game has them in files | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_WINDOWS_PAD_MAPS=0` | reads Rewired's controller maps for every platform, not only Windows' (`WindowsPlayer` only) | `runtime/assets/managed_fields.cpp` |
++| `RADICAL_NEAR_TEXTURES=<MiB>` | textures of renderers in view or near it are read ahead on another thread, at most this much held at a time; 0 (the default) is off; not together with a first-use list. `RADICAL_NEAR_TEXTURES_RESERVE_MIB` (default 24): the C heap kept free besides | `runtime/render/near_textures.h` |
 +| `RADICAL_SCENE_SKIP=<scene>:<path id>:<name>[;...]` | loads the scene without that inactive root GameObject and what is under it | `runtime/assets/scene.cpp` |
 +| `RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=<n>` | a render texture among the game's assets is at most this high, its shape kept | `runtime/render/texture.cpp` |
  | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
  | `RADICAL_GPU_PROFILE=gpu` or `gpu-split` | On PS Vita, `gpu` logs hardware scene times (`gxm-gpu-profile`). Limit the interval with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`. The `gpu-split` mode inserts extra scene boundaries to isolate passes. Measure normal frame times separately with profiling off. | `runtime/gfx/gxm/device_gxm.cpp` |
  | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277). On the Vita, `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` limits the log's CPU-submit summary (per-draw stage times, what draws change, `sceGxmBeginScene`/`sceGxmEndScene` per scene) to those frames | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
-@@ -60,7 +67,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -60,7 +68,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
  | `RADICAL_FIRST_USE_TRACE=<file>` | the first-use trace: what the game loads, the texels it reads, the shader variants it makes and the audio banks it opens after a scene's own objects are in ("First-use lists" below) | `runtime/player/first_use.cpp` |
  | `RADICAL_FIRST_USE=<file>` or `=none` | the first-use list to load with each listed scene; unset, `<data>/radical-first-use.txt` when the data folder has one; `none` or `0` turns it off | `runtime/player/first_use.cpp` |
@@ -56,6 +57,19 @@ index eefd0bf..0afb9a0 100644
  | `RADICAL_TEST_CALLS_ALLOW=<entries>` or `=@<file>` | the methods `RADICAL_TEST_CALLS` may call, each by its exact signature (`Namespace.Class.method(iib)`: `i` int32, `b` bool; entries split by `;`, `,` or white space). Unset or empty, every call is refused: the engine allows nothing by itself, the port names what its run needs | `runtime/player/test_calls.h` |
  
  The PC host resolves command-line paths against the launch directory. It also resolves `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, the path after `wav:` in `RADICAL_AUDIO`, `RADICAL_TEST_CALLS`, the path after `@` in `RADICAL_TEST_CALLS_ALLOW` and `RADICAL_ICALL_TRACE` there.
+diff --git a/docs/texture-subst.md b/docs/texture-subst.md
+index 38543f2..04cb7aa 100644
+--- a/docs/texture-subst.md
++++ b/docs/texture-subst.md
+@@ -47,7 +47,7 @@ The containers are plain files beside the manifest. Like the texture pack's, eac
+ - **Opening.** `--texture-subst <manifest>` on PC, `texture_subst <file>` in the Vita's `radical-game.txt`, or `RADICAL_TEXTURE_SUBST` on both. Without one, the data folder's own `<data>/radical-textures/manifest.bin` is opened when it is there, so a stager only has to put the pack in the data folder. `none` turns it off. A pack that was asked for, or that the data folder carries or requires, and doesn't open stops the run. The manifest is parsed whole and refused on any damage (`texture_subst::parse`; `tests/core/texture_subst_manifest_test.cpp`).
+ - **Reusing texture headers.** With `RADICAL_TEXTURE_SUBST_REUSE_HEADER=1` and a matching `radical-textures.required`, the loader compares each non-readable texture's serialized header to the manifest when it creates the texture. On a match it remembers the source file, pack generation and entry index. A later GPU upload can skip rereading that header, including after eviction. This assumes the serialized files stay unchanged while open. Changing the texture contents or reopening the pack invalidates the match. Missing entries, changed metadata, readable assets and unbound packs use normal validation. The switch defaults to off.
+ - **Loading.** `Texture2D::load_source` asks the pack first. For a listed texture it reads the stored range, checks its SHA-256 (on unbound packs by default, or whenever `RADICAL_TEXTURE_SUBST_VERIFY=1`; bound packs skip redundant per-texture stored-byte SHA-256 hashing by default since staging verified the pack against `radical-textures.required` and open checked the manifest SHA-256 and container sizes), decodes LZ4, and keeps the texels with their format, stored size and mips. Scene prewarm sorts pack-backed uploads by `(container, offset)` and coalesces nearby reads via `SequentialReadScope` so `textures.bin` streams sequentially. They are uploaded as they are (or from the first mip that fits a smaller device), then dropped from the CPU. A device without RGBA 4444 or paletted P4/P8 (D3D11) gets them expanded to RGBA8 at load; a block texture a device can't make is decoded to RGBA8 once at upload.
+-- **Staging ahead of first use.** A texture's texels are read ahead of its first use when the first-use list names it ([first-use.md](first-use.md)). Big ones are also decoded there and laid out as the device's memory holds them (`gfx::Device::DeviceImageFn`), on the read-ahead thread (`texture_subst::prefetch_stored`, `stage_held`). Their first upload is then only a copy into device memory (`upload_device_image`): no LZ4 decode and no swizzle on the frame that first draws them. On the Vita the image is GXM's swizzled mip chain (`gfx/gxm/gxm_image.h`) in an uncached main-memory block of its own, outside the C heap, which the DMA engine copies into CDRAM (about 6 ms for 4 MiB, against 50 ms of LZ4 decode and 47 ms of swizzle on the frame before). A device without an image (D3D11) keeps the decoded texels, in the C heap. Only textures of at least 256 KiB of texels are staged, up to `RADICAL_TEXTURE_STAGE_MIB` (default 24) MiB in all, in the list's order: the C heap keeps 32 MiB free besides a decode, and the kernel's user memory 48 MiB besides the blocks. What doesn't fit is staged, in order, as first uses free room. A staged texture is held in main memory, not in device memory, so the fast-memory budget the load-time prewarm keeps is untouched. Staged textures go when the next scene's load begins, but for those its list names again. `RADICAL_TEXTURE_STAGE=0` turns staging off. The end of the run logs how many were staged, used and dropped.
++- **Staging ahead of first use.** A texture's texels are read ahead of its first use when the first-use list names it ([first-use.md](first-use.md)). Big ones are also decoded there and laid out as the device's memory holds them (`gfx::Device::DeviceImageFn`), on the read-ahead thread (`texture_subst::prefetch_stored`, `stage_held`). Their first upload is then only a copy into device memory (`upload_device_image`): no LZ4 decode and no swizzle on the frame that first draws them. On the Vita the image is GXM's swizzled mip chain (`gfx/gxm/gxm_image.h`) in an uncached main-memory block of its own, outside the C heap, which the DMA engine copies into CDRAM (about 6 ms for 4 MiB, against 50 ms of LZ4 decode and 47 ms of swizzle on the frame before). A device without an image (D3D11) keeps the decoded texels, in the C heap. Only textures of at least 256 KiB of texels are staged, up to `RADICAL_TEXTURE_STAGE_MIB` (default 24) MiB in all, in the list's order: the C heap keeps `RADICAL_TEXTURE_STAGE_RESERVE_MIB` (default 32) MiB free besides a decode, and the kernel's user memory 48 MiB besides the blocks. What doesn't fit is staged, in order, as first uses free room. A staged texture is held in main memory, not in device memory, so the fast-memory budget the load-time prewarm keeps is untouched. Staged textures go when the next scene's load begins, but for those its list names again. `RADICAL_TEXTURE_STAGE=0` turns staging off. The end of the run logs how many were staged, used and dropped.
+ - **Sizes.** `Texture.width` and `height`, sprite rects and UVs stay the asset's **logical** size. Shaders get the stored size in `_TexelSize` (`Texture2D::sampled_size`, as for a texture read from a smaller mip), taken from the manifest before the texels are read, so the first draw has it too. A stored texture with a different aspect is fine: UVs are normalized.
+ - **Readable textures are substituted only when the port approves them.** Stored texels aren't the asset's pixels, and a readable texture's pixels are the game's to read and write (`GetPixels`, `SetPixels`). The engine refuses a listed asset whose `m_IsReadable` is set and reads its own data, unless the manifest marks that texture **approved readable** (its `kApprovedReadable` flag). That flag is the port's word that the game never reads or writes the texture's pixels on the CPU: most readable flags are import settings nobody needed, and only the port can audit its game's code for the reads. An approved texture becomes not readable when its stored texels are used, as if it had been imported without Read/Write: `isReadable` is false (asking loads it first, so the answer doesn't change later), and `GetPixels`, `GetPixels32` and `GetRawTextureData` throw Unity's `UnityException` ("Texture '...' is not readable"). A game that checks `isReadable` before it reads takes the non-readable path. A substitution the engine refuses (its bytes fail a check) leaves the texture readable, with its own data and CPU copy. The flag must match the asset: a texture marked approved whose asset isn't readable is refused as another build's. A port's builder leaves every other readable texture out. A `LoadImage` or `Reinitialize` replaces a texture's contents and ends any load of its asset still pending.
+ - **Figures.** The end of the run logs how many textures came from the pack (and how many of them were approved readable ones), the bytes read and decoded, the time spent reading, hashing and decoding, and whether the pack was bound to the data (`radical.log`, `texture-subst`).
 diff --git a/hosts/linux/main.cpp b/hosts/linux/main.cpp
 index 848902e..cc102ab 100644
 --- a/hosts/linux/main.cpp
@@ -7673,7 +7687,7 @@ index 41f7dc0..e165afe 100644
  
  // ---- The trace -------------------------------------------------------------------------------------------------
 diff --git a/runtime/player/player.cpp b/runtime/player/player.cpp
-index 5db5eb2..44f849a 100644
+index 5db5eb2..9cb25d8 100644
 --- a/runtime/player/player.cpp
 +++ b/runtime/player/player.cpp
 @@ -50,6 +50,7 @@
@@ -7684,7 +7698,15 @@ index 5db5eb2..44f849a 100644
  #include "player/first_use.h"
  #include "player/player_loop.h"
  #include "player/player_internal.h"
-@@ -1283,6 +1284,30 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
+@@ -59,6 +60,7 @@
+ #include "player/screen.h"
+ #include "player/stats.h"
+ #include "player/state_hash.h"
++#include "render/near_textures.h"
+ #include "render/draw_log.h"
+ #include "player/test_calls.h"
+ #include "render/camera.h"
+@@ -1283,6 +1285,30 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
      if (has_local_saved) icalls::set_phase(local_saved);
  }
  
@@ -7715,7 +7737,7 @@ index 5db5eb2..44f849a 100644
  void render_cameras(const std::string& where) {
      // Rendering is runtime/render's (render::render_frame): cameras that render into a texture
      // first, then the rest, each group by depth. Per camera it calls back here for Unity's
-@@ -1295,6 +1320,7 @@ void render_cameras(const std::string& where) {
+@@ -1295,6 +1321,7 @@ void render_cameras(const std::string& where) {
          if (c->enabled && c->game_object && !c->destroying && !c->game_object->destroying &&
              active_in_hierarchy(c->game_object))
              cams.push_back(c);
@@ -7723,7 +7745,7 @@ index 5db5eb2..44f849a 100644
      // A script may destroy the camera (DestroyImmediate(GetComponent<Camera>()) clears game_object) or its
      // GameObject mid-loop: the camera's remaining messages are then dropped, as Unity stops rendering that camera.
      auto camera_gone = [](Camera* cam) {
-@@ -1487,6 +1513,8 @@ void render_cameras(const std::string& where) {
+@@ -1487,6 +1514,8 @@ void render_cameras(const std::string& where) {
          if (icalls::phase_generation() != phase_gen) icalls::set_phase(phase);
      };
      render::render_frame_cameras(cams, hooks, where);
@@ -7732,7 +7754,7 @@ index 5db5eb2..44f849a 100644
  }
  
  void probe_progress(const std::string& when) { report::probe(when); }
-@@ -3466,6 +3494,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
+@@ -3466,6 +3495,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
      } else if (auto* comp = fast_object_cast<Component>(original); comp && comp->game_object) {
          root_go = comp->game_object;
      }
@@ -7742,7 +7764,7 @@ index 5db5eb2..44f849a 100644
  
      // Single non-GameObject clone (e.g. ScriptableObject asset).
      if (!root_go) {
-@@ -3576,6 +3607,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
+@@ -3576,6 +3608,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                      dc->culling_mask = sc->culling_mask;
                      dc->allow_hdr = sc->allow_hdr;
                      dc->rendering_path = sc->rendering_path;
@@ -7751,7 +7773,7 @@ index 5db5eb2..44f849a 100644
                      dc->field_of_view = sc->field_of_view;
                      dc->aspect = sc->aspect;
                      dc->use_physical_properties = sc->use_physical_properties;
-@@ -3892,6 +3925,16 @@ void destroy_immediate(Object* obj) {
+@@ -3892,6 +3926,16 @@ void destroy_immediate(Object* obj) {
          auto* root = static_cast<GameObject*>(obj);
          std::vector<GameObject*> tree;
          collect_hierarchy(root, tree);
@@ -7768,7 +7790,7 @@ index 5db5eb2..44f849a 100644
          std::vector<int32_t> tree_ids;
          std::vector<MonoBehaviour*> scripts_in_tree;
          tree_ids.reserve(tree.size());
-@@ -4347,6 +4390,30 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4347,6 +4391,30 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          return stats;
      }
      if (g_unloading_unused) return stats;
@@ -7799,7 +7821,7 @@ index 5db5eb2..44f849a 100644
      g_unloading_unused = true;
      struct Guard {
          ~Guard() { g_unloading_unused = false; }
-@@ -4363,6 +4430,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4363,6 +4431,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          t_stage = now;
      };
  
@@ -7813,7 +7835,7 @@ index 5db5eb2..44f849a 100644
      // Snapshot all live objects once and classify into unconditional roots vs unload candidates.
      std::vector<Object*> all;
      {
-@@ -4371,12 +4445,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4371,12 +4446,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          for (Object* o : snap)
              if (!o->destroying && !o->destroyed) all.push_back(o);
      }
@@ -7827,7 +7849,7 @@ index 5db5eb2..44f849a 100644
      static const bool slot_marks = env_switch("RADICAL_UNLOAD_SLOT_MARKS", true);
      uint32_t slot_end = 0;
      std::vector<Object*> by_slot;
-@@ -4399,8 +4468,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4399,8 +4469,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
  
      std::vector<Object*> candidates;
      std::vector<Object*> work;
@@ -7836,7 +7858,7 @@ index 5db5eb2..44f849a 100644
  
      auto mark_alive = [&](Object* target) {
          if (!target || target->destroying || target->destroyed) return;
-@@ -4470,6 +4537,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4470,6 +4538,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          }
      }
  
@@ -7844,7 +7866,7 @@ index 5db5eb2..44f849a 100644
      if (candidates.empty()) {
          gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
          return stats;
-@@ -4675,7 +4743,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4675,7 +4744,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
           "%zu prefab, %zu other), kept %zu in %.2f ms%s (%zu objects; classify %.1f, mark %.1f, gc %.1f, retire %.1f ms)",
           where ? where : "script", stats.unloaded, stats.textures, stats.sprites, stats.materials, stats.meshes,
           stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
@@ -7853,7 +7875,7 @@ index 5db5eb2..44f849a 100644
      return stats;
  }
  
-@@ -5390,6 +5458,35 @@ int run(const Options& options) {
+@@ -5390,6 +5459,35 @@ int run(const Options& options) {
              player_loop::run_to(player_loop::Native::FinishFrameRendering);
              render_cameras(where);
          }
@@ -7889,14 +7911,16 @@ index 5db5eb2..44f849a 100644
          player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
          {
              static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
-@@ -5464,6 +5561,7 @@ int run(const Options& options) {
+@@ -5464,7 +5562,9 @@ int run(const Options& options) {
  #ifdef RADICAL_PHYSICS3D
      physics3d::shutdown();
  #endif
 +    anim::read_ahead_shutdown();
      first_use::shutdown();
++    render::near_textures_stop();
      stats::run_end();
      state_hash::shutdown();
+     render::draw_log::shutdown();
 diff --git a/runtime/player/player.h b/runtime/player/player.h
 index 9d4501d..fdbef48 100644
 --- a/runtime/player/player.h
@@ -8567,6 +8591,304 @@ index d9614e4..a0b7630 100644
          for (const serialize::ObjectInfo& info : f->objects()) {
              if (f->object_class_id(info) != serialize::unity::Shader::kClassId) continue;
              serialize::ObjectHandle h{f, &info};
+diff --git a/runtime/render/near_textures.cpp b/runtime/render/near_textures.cpp
+new file mode 100644
+index 0000000..051a849
+--- /dev/null
++++ b/runtime/render/near_textures.cpp
+@@ -0,0 +1,263 @@
++#include "render/near_textures.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <mutex>
++#include <unordered_map>
++#include <unordered_set>
++
++#include "core/log.h"
++#include "core/mutex.h"
++#include "core/native_thread.h"
++#include "core/platform.h"
++#include "core/profile.h"
++#include "render/camera.h"
++#include "render/material.h"
++#include "render/objects.h"
++#include "render/renderer.h"
++#include "render/scene_internal.h"
++#include "render/sprite.h"
++#include "render/texture_subst.h"
++#include "serialize/prefetch.h"
++
++namespace radical::render {
++
++namespace {
++
++constexpr size_t kPerFrame = 160;       // renderers looked at in a frame, at most
++constexpr double kFrameSeconds = 0.0004;  // and for how long
++constexpr float kNear = 0.75f;          // how far out of view is near: this part of the view's half width
++constexpr double kKeep = 20.0;          // seconds a texture read ahead waits for its first use
++constexpr double kAgain = 30.0;         // seconds before one dropped unused is read again
++constexpr size_t kQueue = 64;           // textures waiting to be read, at most
++
++size_t budget() {
++    static const size_t bytes = [] {
++        const char* e = std::getenv("RADICAL_NEAR_TEXTURES");
++        const long v = e && *e ? std::strtol(e, nullptr, 10) : 0;
++        return v > 0 && v < 256 ? size_t(v) << 20 : size_t(0);
++    }();
++    return bytes;
++}
++
++// The free C heap the reads leave, besides what they take.
++int64_t heap_reserve() {
++    static const int64_t bytes = [] {
++        const char* e = std::getenv("RADICAL_NEAR_TEXTURES_RESERVE_MIB");
++        const long v = e && *e ? std::strtol(e, nullptr, 10) : 24;
++        return int64_t(std::clamp(v, 0L, 256L)) << 20;
++    }();
++    return bytes;
++}
++
++bool heap_has_room(uint64_t bytes) {
++    const int64_t free_heap = platform::c_heap_free_bytes();
++    return free_heap < 0 || free_heap >= heap_reserve() + int64_t(bytes);
++}
++
++struct Reader {
++    platform::Mutex m;
++    platform::WakeSignal wake;
++    platform::NativeThread thread;
++    std::vector<long> queue;  // the pack's indices, first come first read
++    std::atomic<bool> stop{false};
++    std::atomic<uint64_t> read{0}, waits{0};
++    std::atomic<uint64_t> micros{0};
++};
++Reader* g_reader = nullptr;
++
++// Main thread.
++struct Asked {
++    double at = 0;        // when it was last asked for
++    int32_t texture = 0;  // for which texture (instance id)
++};
++std::unordered_map<long, Asked> g_asked;       // by the pack's index
++std::unordered_set<int32_t> g_unlisted;        // textures the pack doesn't list, by instance id
++size_t g_cursor = 0;
++double g_next_expiry = 0;
++
++void reader_main(Reader* r) {
++    for (;;) {
++        long index = -1;
++        {
++            std::unique_lock<platform::Mutex> lk(r->m);
++            while (r->queue.empty() && !r->stop.load()) {
++                lk.unlock();
++                r->wake.wait();
++                lk.lock();
++            }
++            if (r->stop.load()) return;
++            index = r->queue.front();
++        }
++        if (texture_subst::prefetched_bytes() + texture_subst::staged_bytes() >= budget() || !heap_has_room(0)) {
++            r->waits++;
++            r->wake.wait_for(0.03);  // for first uses to take some; the main thread takes out what isn't wanted any more
++            continue;
++        }
++        {
++            std::lock_guard<platform::Mutex> lk(r->m);
++            if (r->queue.empty() || r->queue.front() != index) continue;
++            r->queue.erase(r->queue.begin());
++        }
++        const double t0 = platform::now();
++        bool stage = true;
++        if (texture_subst::prefetch_stored(index, serialize::prefetch::generation().load(), &stage)) r->read++;
++        r->micros += uint64_t((platform::now() - t0) * 1e6);
++    }
++}
++
++Reader* reader() {
++    if (!g_reader) {
++        g_reader = new Reader();
++        if (!g_reader->thread.start("radical_near_tex", [r = g_reader] { reader_main(r); },
++                                    platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low))
++            RERROR("texture", "the thread that reads near textures ahead can't be started");
++    }
++    return g_reader;
++}
++
++bool to_load(const Texture* t) {
++    if (!t || t->class_id != ClassID::Texture2D) return false;
++    const auto* tex = static_cast<const Texture2D*>(t);
++    return tex->source && !tex->source_loaded && !tex->tex && !tex->readable && tex->pack_source < 0;
++}
++
++// What a camera sees and what is near it: boxes grown by a part of the view's width where the box is.
++struct View {
++    uint32_t mask = 0;
++    Matrix4 vp;
++    bool sees(const Vector3& c, const Vector3& e) const {
++        // Clip coordinates of the box's centre, and how far its extents reach along each.
++        auto row = [&](int r, float& mid, float& reach) {
++            mid = vp.at(r, 0) * c.x + vp.at(r, 1) * c.y + vp.at(r, 2) * c.z + vp.at(r, 3);
++            reach = std::fabs(vp.at(r, 0)) * e.x + std::fabs(vp.at(r, 1)) * e.y + std::fabs(vp.at(r, 2)) * e.z;
++        };
++        float x, xr, y, yr, w, wr;
++        row(0, x, xr);
++        row(1, y, yr);
++        row(3, w, wr);
++        if (w + wr <= 0) return false;  // behind
++        const float side = (w + wr) * (1 + kNear);
++        return std::fabs(x) - xr <= side && std::fabs(y) - yr <= side;
++    }
++};
++
++void ask(Texture2D* tex, double now) {
++    if (g_unlisted.count(tex->instance_id)) return;
++    uint64_t stored = 0;
++    const long index = texture_subst::find_listed(tex->source.file->name(), tex->source.path_id, &stored);
++    if (index < 0 || stored > budget()) {
++        g_unlisted.insert(tex->instance_id);
++        return;
++    }
++    Reader* r = reader();
++    {
++        std::lock_guard<platform::Mutex> lk(r->m);
++        if (r->queue.size() >= kQueue) return;  // asked for again when its turn comes
++        auto [it, fresh] = g_asked.emplace(index, Asked{now, tex->instance_id});
++        if (!fresh) {
++            if (now - it->second.at < kAgain) return;
++            it->second = Asked{now, tex->instance_id};
++        }
++        r->queue.push_back(index);
++    }
++    r->wake.notify();
++}
++
++}  // namespace
++
++void near_textures_frame(const std::vector<Camera*>& cameras) {
++    if (!budget() || texture_subst::digest().empty()) return;
++    static profile::Counter* const counter = profile::counter("render: near textures");
++    profile::Scope timed(counter);
++    const double now = platform::now();
++    if (now >= g_next_expiry) {
++        g_next_expiry = now + 0.5;
++        // What is still wanted: asked for not long ago, and its texture still there and not loaded.
++        std::unordered_set<long> keep;
++        for (auto it = g_asked.begin(); it != g_asked.end();) {
++            const double age = now - it->second.at;
++            const Object* o = find_object(it->second.texture);
++            const bool wanted = o && !o->is_destroyed() && o->class_id == ClassID::Texture2D &&
++                                to_load(static_cast<const Texture2D*>(o));
++            if (wanted && age < kKeep) keep.insert(it->first);
++            it = !wanted || age >= kAgain ? g_asked.erase(it) : std::next(it);
++        }
++        if (g_reader) {
++            std::lock_guard<platform::Mutex> lk(g_reader->m);
++            auto& q = g_reader->queue;
++            q.erase(std::remove_if(q.begin(), q.end(), [&](long index) { return !keep.count(index); }), q.end());
++        }
++        texture_subst::drop_prefetched(&keep);
++        if (g_unlisted.size() > 4096) g_unlisted.clear();
++    }
++    if (!heap_has_room(0)) return;
++
++    View views[8];
++    size_t n_views = 0;
++    uint32_t mask = 0;
++    for (Camera* c : cameras) {
++        if (n_views == 8) break;
++        if (c->is_destroyed() || !c->culling_mask) continue;
++        View& v = views[n_views++];
++        v.mask = c->culling_mask;
++        v.vp = camera_projection(c) * camera_world_to_camera(c);
++        mask |= v.mask;
++    }
++    if (!n_views) return;
++
++    static std::vector<Renderer*> some;
++    some.clear();
++    size_t total = 0;
++    const auto take = [&](int, Renderer* const* renderers, const uint64_t*, size_t n, uint64_t) {
++        const size_t from = std::max(g_cursor, total), to = std::min(g_cursor + kPerFrame, total + n);
++        if (from < to) some.insert(some.end(), renderers + (from - total), renderers + (to - total));
++        total += n;
++    };
++    detail::g_active_sprites.each_layer_in_mask(mask, take);
++    detail::g_active_meshes.each_layer_in_mask(mask, take);
++
++    size_t looked = 0;
++    for (Renderer* r : some) {
++        if (looked && looked % 16 == 0 && platform::now() - now > kFrameSeconds) break;
++        looked++;
++        if (!r->enabled || r->force_rendering_off || !r->game_object) continue;
++        Texture2D* wanted[8];
++        size_t n = 0;
++        const auto want = [&](Texture* t) {
++            if (n < 8 && to_load(t)) wanted[n++] = static_cast<Texture2D*>(t);
++        };
++        if (r->class_id == ClassID::SpriteRenderer)
++            if (const Sprite* s = static_cast<SpriteRenderer*>(r)->sprite; s && !s->is_destroyed()) want(s->texture);
++        if (const Material* m = r->active_material_0(); m && !m->is_destroyed())
++            for (const auto& [id, value] : m->props.all()) want(value.texture());
++        if (!n) continue;
++        Vector3 center, extents;
++        r->compute_world_bounds(center, extents);
++        const uint32_t bit = 1u << (r->game_object->layer & 31);
++        const bool near = std::any_of(views, views + n_views,
++                                      [&](const View& v) { return (v.mask & bit) && v.sees(center, extents); });
++        if (near)
++            for (size_t i = 0; i < n; ++i) ask(wanted[i], now);
++    }
++    g_cursor = g_cursor + looked >= total ? 0 : g_cursor + looked;
++}
++
++void near_textures_stop() {
++    if (!g_reader) return;
++    g_reader->stop.store(true);
++    g_reader->wake.notify();
++    g_reader->thread.join();
++    RLOG("texture", "near textures: %llu read ahead in %.0f ms on another thread, %llu waits for room",
++         (unsigned long long)g_reader->read.load(), double(g_reader->micros.load()) / 1000.0,
++         (unsigned long long)g_reader->waits.load());
++    delete g_reader;
++    g_reader = nullptr;
++    g_asked.clear();
++    g_unlisted.clear();
++    g_cursor = 0;
++}
++
++}  // namespace radical::render
+diff --git a/runtime/render/near_textures.h b/runtime/render/near_textures.h
+new file mode 100644
+index 0000000..35cf9c1
+--- /dev/null
++++ b/runtime/render/near_textures.h
+@@ -0,0 +1,23 @@
++// Textures read ahead for what is about to come into view. A texture's texels are read, decoded and uploaded on the
++// frame that first draws it: tens of milliseconds on the PS Vita, mostly the memory card's, on a frame of play. Here a
++// few renderers a frame are looked at, in turn; one that is in view or near it, with a texture still to load that the
++// open substitution pack lists, has that texture's stored texels read (and a big one's decoded) on another thread.
++// Its first draw then only uploads them. For games whose scenes can't be recorded (docs/first-use.md), as random rooms.
++#pragma once
++
++#include <vector>
++
++namespace radical {
++class Camera;
++}
++
++namespace radical::render {
++
++// RADICAL_NEAR_TEXTURES=<MiB>: what is read ahead and held at most; 0 (the default) turns it off. Main thread, once a
++// frame, with the cameras about to draw.
++void near_textures_frame(const std::vector<Camera*>& cameras);
++
++// Stops the reading thread, before the substitution pack closes. The figures go to the log.
++void near_textures_stop();
++
++}  // namespace radical::render
 diff --git a/runtime/render/program_source.cpp b/runtime/render/program_source.cpp
 index 3f29dd9..31d9969 100644
 --- a/runtime/render/program_source.cpp
@@ -8623,8 +8945,20 @@ index 3f29dd9..31d9969 100644
      std::vector<CgProgram> programs;
      if (!parse_cg_programs(text, read_in_folder, &folder, programs, error)) {
          error = manifest + ": " + error;
+diff --git a/runtime/render/render.cmake b/runtime/render/render.cmake
+index ff8f1a7..a98cb9a 100644
+--- a/runtime/render/render.cmake
++++ b/runtime/render/render.cmake
+@@ -100,6 +100,7 @@ target_sources(radical_runtime PRIVATE
+   runtime/render/renderer.cpp
+   runtime/render/ring_space.cpp
+   runtime/render/scene_collect.cpp
++  runtime/render/near_textures.cpp
+   runtime/render/scene_prewarm.cpp
+   runtime/render/shader.cpp
+   runtime/render/sprite.cpp
 diff --git a/runtime/render/renderer.cpp b/runtime/render/renderer.cpp
-index 0d0b654..6075c5a 100644
+index 0d0b654..62fc0db 100644
 --- a/runtime/render/renderer.cpp
 +++ b/runtime/render/renderer.cpp
 @@ -1,6 +1,7 @@
@@ -8635,7 +8969,7 @@ index 0d0b654..6075c5a 100644
  #include <algorithm>
  #include <atomic>
  #include <cctype>
-@@ -28,6 +29,7 @@
+@@ -28,18 +29,23 @@
  #include "player/report.h"
  #include "player/timing.h"
  #include "render/camera.h"
@@ -8643,7 +8977,12 @@ index 0d0b654..6075c5a 100644
  #include "render/formats.h"
  #include "render/geometry_pool.h"
  #include "render/image.h"
-@@ -39,7 +41,10 @@
+ #include "render/lighting.h"
+ #include "render/lightmap.h"
+ #include "render/material.h"
++#include "render/near_textures.h"
+ #include "render/ring_space.h"
+ #include "render/scene_internal.h"
  #include "render/sprite.h"
  #include "render/texture_pack.h"
  #include "render/ui.h"
@@ -8654,7 +8993,7 @@ index 0d0b654..6075c5a 100644
  #include "render/renderer_internal.h"
  
  #ifdef __vita__
-@@ -314,13 +319,21 @@ void trim_temporary_pool() {
+@@ -314,13 +320,21 @@ void trim_temporary_pool() {
      }
  }
  
@@ -8677,7 +9016,7 @@ index 0d0b654..6075c5a 100644
          g_target_rt = rt;
      } else {
          dev->set_render_target(nullptr, nullptr);
-@@ -478,7 +491,7 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
+@@ -478,7 +492,7 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
  // mid-frame.
  bool hdr_screen_through_temporary(const Camera* cam) {
      if (!cam || camera_hdr_format(cam) == fmt::None || !blit_material()) return false;
@@ -8686,7 +9025,7 @@ index 0d0b654..6075c5a 100644
      gfx::Device* dev = device();
      if (!dev || !dev->grabs()) return false;
      int w, h;
-@@ -1252,15 +1265,30 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
+@@ -1252,15 +1266,30 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
      return false;
  }
  
@@ -8726,7 +9065,7 @@ index 0d0b654..6075c5a 100644
  }
  
  // The sky is a direction field. Draw the inside of a unit cube with the camera's rotation and lens, independent
-@@ -1331,7 +1359,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
+@@ -1331,7 +1360,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
  
  void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false) {
      const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
@@ -8735,7 +9074,7 @@ index 0d0b654..6075c5a 100644
      if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
      else if (cf == 3 || fresh_depth) dev->clear(false, bg, true, 0.0f, true, 0);
      if (cf == 1) draw_skybox(dev, cam);
-@@ -1391,6 +1419,69 @@ Rect pixel_viewport() { return g_pixel_viewport; }
+@@ -1391,6 +1420,69 @@ Rect pixel_viewport() { return g_pixel_viewport; }
  
  void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
  
@@ -8805,7 +9144,7 @@ index 0d0b654..6075c5a 100644
  void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
      static int64_t g_render_frame_stamp = 0;
      const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
-@@ -1400,6 +1491,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1400,6 +1492,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
      }
      if (dev && !dev->pump_events()) player::state.quit_requested = true;
      make_rings(dev);
@@ -8813,11 +9152,12 @@ index 0d0b654..6075c5a 100644
      {
          static profile::Counter* const c_prep_canv = profile::counter("render: prepare_canvases");
          profile::Scope sc(c_prep_canv);
-@@ -1419,7 +1511,81 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1419,7 +1512,82 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
          if (ta != tb) return ta;
          return camera_depth_order_less(a, b);
      });
 +    order_urp_cameras(cams);
++    near_textures_frame(cams);  // before a panel that hides them takes any out
 +    // Behind an opaque panel over the whole screen (a loading screen) nothing shows: once a frame drawn there put no new
 +    // texture on the device and was quick (what a level's first frame loads is loaded before it is seen), the screen's
 +    // cameras and the canvases under the panel draw in one frame of eight (of thirty behind a menu). Cameras into textures always draw.
@@ -8895,7 +9235,7 @@ index 0d0b654..6075c5a 100644
      if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
      if (gfx::gpu_cost::enabled()) gfx::gpu_cost::begin_frame(g_frame);
      RenderTexture* saved_active = g_active;
-@@ -1443,13 +1609,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1443,13 +1611,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              Camera* c = cams[j];
              if (!live_camera(c) || live_target(c) != nullptr) continue;
              int eff = hooks.image_effect_count ? hooks.image_effect_count(c) : 0;
@@ -8911,7 +9251,7 @@ index 0d0b654..6075c5a 100644
      bool drew_to_backbuffer = false;
      auto flush_screen_accum = [&]() {
          if (screen_accum && !screen_accum->is_destroyed()) {
-@@ -1472,6 +1639,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1472,6 +1641,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              release_temporary(screen_accum);
          }
          screen_accum = nullptr;
@@ -8919,7 +9259,7 @@ index 0d0b654..6075c5a 100644
      };
      auto covers_whole_screen = [&](const Rect& pr) {
          if (!dev) return true;
-@@ -1494,6 +1662,15 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1494,6 +1664,15 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              dev->clear(true, zero, false, 0.0f, false, 0);
          }
      };
@@ -8935,7 +9275,7 @@ index 0d0b654..6075c5a 100644
      for (size_t ci = 0; ci < cams.size(); ci++) {
          Camera* cam = cams[ci];
          // Earlier cameras' callbacks (OnPreRender/OnPostRender/OnRenderImage) may have destroyed or disabled this camera.
-@@ -1544,13 +1721,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1544,13 +1723,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
              target = live_target(cam);
              scene = target;
@@ -8954,7 +9294,7 @@ index 0d0b654..6075c5a 100644
              int scaled_w = cam_w, scaled_h = cam_h;
              if (scale_camera) compute_scaled_rt_size(cam_w, cam_h, rscale, 16, scaled_w, scaled_h);
              const bool use_scaled = scale_camera && (scaled_w < cam_w || scaled_h < cam_h);
-@@ -1560,11 +1740,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1560,11 +1742,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                      if (full_screen) {
                          release_temporary(screen_accum);
                          screen_accum = nullptr;
@@ -8978,7 +9318,7 @@ index 0d0b654..6075c5a 100644
                      if (!clears_color && screen_accum && full_screen) {
                          src = screen_accum;
                          screen_accum = nullptr;
-@@ -1663,7 +1854,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1663,7 +1856,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
              // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
              // are screen-sized and use the camera's pixel rect directly.
@@ -8988,7 +9328,7 @@ index 0d0b654..6075c5a 100644
              if (need_prepass) {
                  sc_setup.reset();
                  render_legacy_shadow(cam, items);
-@@ -1713,6 +1905,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1713,6 +1907,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              touch_gl();
              continue;
          }
@@ -9012,7 +9352,7 @@ index 0d0b654..6075c5a 100644
          items.clear();  // the page copies its draws held go before the queue does
          end_of_camera(cam);
          if (hooks.render_object) {
-@@ -1859,6 +2068,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1859,6 +2070,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
          gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
          render_overlay_canvases();
      }
@@ -9686,6 +10026,38 @@ index 802e095..971552d 100644
      rt->color_format = d.color_format;
      rt->depth_format = d.depth_format;
      rt->use_mipmap = d.use_mipmap;
+diff --git a/runtime/render/texture_subst.cpp b/runtime/render/texture_subst.cpp
+index 805aaea..75afdb7 100644
+--- a/runtime/render/texture_subst.cpp
++++ b/runtime/render/texture_subst.cpp
+@@ -77,9 +77,16 @@ std::atomic<size_t> g_staged_bytes{0};  // State::ahead's staged bytes, and what
+ std::atomic<gfx::Device::DeviceImageFn> g_image_fn{nullptr};
+ 
+ // Staging (texture_subst.h, stage_held): textures of at least kStageMinBytes of texels, up to the budget in all, while
+-// the C heap keeps kStageHeapReserve free besides the texture's decode.
++// the C heap keeps stage_heap_reserve() (RADICAL_TEXTURE_STAGE_RESERVE_MIB, default 32) free besides the texture's decode.
+ constexpr uint64_t kStageMinBytes = 256 * 1024;
+-constexpr int64_t kStageHeapReserve = int64_t(32) << 20;
++int64_t stage_heap_reserve() {
++    static const int64_t bytes = [] {
++        const char* mib = std::getenv("RADICAL_TEXTURE_STAGE_RESERVE_MIB");
++        const long v = mib && *mib ? std::strtol(mib, nullptr, 10) : 32;
++        return int64_t(v >= 0 && v < 1024 ? v : 32) << 20;
++    }();
++    return bytes;
++}
+ size_t stage_budget() {
+     static const size_t bytes = [] {
+         const char* on = std::getenv("RADICAL_TEXTURE_STAGE");
+@@ -725,7 +732,7 @@ Room stage_room(uint64_t bytes) {
+     if (!budget || bytes < kStageMinBytes || bytes > budget) return Room::Never;
+     if (g_staged_bytes.load() + bytes > budget) return Room::NotNow;
+     const int64_t free_heap = platform::c_heap_free_bytes();
+-    if (free_heap >= 0 && free_heap < kStageHeapReserve + int64_t(bytes)) return Room::NotNow;
++    if (free_heap >= 0 && free_heap < stage_heap_reserve() + int64_t(bytes)) return Room::NotNow;
+     return Room::Yes;
+ }
+ }  // namespace
 diff --git a/runtime/render/texture_subst_manifest.cpp b/runtime/render/texture_subst_manifest.cpp
 index 0e442ef..768ef2a 100644
 --- a/runtime/render/texture_subst_manifest.cpp

@@ -36,7 +36,7 @@ title_id HAND00001
 title Have a Nice Death
 data ux0:radical-data/hand/Data
 platform WindowsPlayer
-texture_subst ux0:radical-data/hand/immagini/manifest.bin
+texture_subst ux0:radical-data/hand/${IMMAGINI:-immagini-ordinate}/manifest.bin
 cg_programs app0:cg/cg-programs.txt
 env RADICAL_SCENE_PREWARM=0
 env RADICAL_TEXTURE_SUBST_REUSE_HEADER=1
@@ -55,6 +55,10 @@ env RADICAL_ANIM_READ_AHEAD_KB=768
 env RADICAL_LOADING_ICON=LD_Loading
 env RADICAL_SCENE_SKIP=Shop_01:5557:InGameShop
 env RADICAL_TOP_FIRST_CAMERA=LightCamera
+env RADICAL_NEAR_TEXTURES=4
+env RADICAL_NEAR_TEXTURES_RESERVE_MIB=12
+env RADICAL_TEXTURE_STAGE_MIB=6
+env RADICAL_TEXTURE_STAGE_RESERVE_MIB=12
 env RADICAL_UI_OPAQUE=sactx-1-2048x2048-Crunch-FxTransitionScreen:0,0.265625,0.46875,0.529297
 $MISURA
 T
