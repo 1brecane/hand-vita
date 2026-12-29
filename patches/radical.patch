@@ -1,3 +1,23 @@
+diff --git a/docs/run-harness.md b/docs/run-harness.md
+index eefd0bf..b2f28ac 100644
+--- a/docs/run-harness.md
++++ b/docs/run-harness.md
+@@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+ | `RADICAL_FIXED_DISPLAY=<w>x<h>` | the screen is a fixed display of that size, as on a console: the window is that size and `Screen.SetResolution` is clamped to it (the PS Vita's `960x544`), so a PC run shows what a game lays out and draws at a console's resolution | `runtime/player/screen.cpp` |
+ | `RADICAL_VSYNC=<0..4>` | overrides `QualitySettings.vSyncCount` for frame pacing (clamped to `0..4`; still controls software pacing in hidden-window runs; bypassed only in `RADICAL_FIXED_DT` deterministic runs) | `runtime/player/timing.cpp` |
+ | `RADICAL_RENDER_SCALE=<0.25..1.0>` | scales eligible perspective cameras rendering to the screen (excluding orthographic cameras and explicit target textures); positive values clamp to `[0.25, 1.0]`, while non-positive, invalid, or `>= 0.999` values use `1.0` | `runtime/render/renderer.cpp` |
++| `RADICAL_RENDER_SCALE_MIN=<0.25..1.0>` | lets that scale go down to this one, a sixteenth at a time, while the CPU waits for the GPU and the frame is slower than the display; it goes up again when that stops (`runtime/render/dynamic_scale.h`; GXM only) |
+ | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
+ | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
+ | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
+@@ -43,6 +44,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+ | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
+ | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
+ | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
++| `RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=<n>` | a render texture among the game's assets is at most this high, its shape kept | `runtime/render/texture.cpp` |
+ | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
+ | `RADICAL_GPU_PROFILE=gpu` or `gpu-split` | On PS Vita, `gpu` logs hardware scene times (`gxm-gpu-profile`). Limit the interval with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`. The `gpu-split` mode inserts extra scene boundaries to isolate passes. Measure normal frame times separately with profiling off. | `runtime/gfx/gxm/device_gxm.cpp` |
+ | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277). On the Vita, `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` limits the log's CPU-submit summary (per-draw stage times, what draws change, `sceGxmBeginScene`/`sceGxmEndScene` per scene) to those frames | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
 diff --git a/hosts/linux/main.cpp b/hosts/linux/main.cpp
 index 848902e..cc102ab 100644
 --- a/hosts/linux/main.cpp
@@ -5153,8 +5173,37 @@ index bcfc2c8..dea3fb9 100644
              RWARN("d3d11", "RADICAL_WINDOW=%s has no desktop window in headless Linux DXVK-native; rendering offscreen",
                    mode.c_str());
          }
+diff --git a/runtime/gfx/device.cpp b/runtime/gfx/device.cpp
+index 9a80917..d2bdd7c 100644
+--- a/runtime/gfx/device.cpp
++++ b/runtime/gfx/device.cpp
+@@ -2,6 +2,11 @@
+ 
+ namespace radical::gfx {
+ 
++double& gpu_wait_total() {
++    static double seconds = 0;
++    return seconds;
++}
++
+ Counters& counters() {
+     static Counters c;
+     return c;
+diff --git a/runtime/gfx/device.h b/runtime/gfx/device.h
+index fb8891a..ebb379a 100644
+--- a/runtime/gfx/device.h
++++ b/runtime/gfx/device.h
+@@ -607,6 +607,8 @@ struct Counters {
+     uint64_t texture_rename_waits = 0;  // such uploads that waited for the GPU instead (gxm::may_rename_upload said no)
+ };
+ Counters& counters();
++// Seconds the CPU has waited for the GPU since the start (GXM only: 0 elsewhere).
++double& gpu_wait_total();
+ 
+ // SystemInfo.graphicsUVStartsAtTop: texture v = 0 is the top row of a render target. True on every backend: Direct3D
+ // 11 natively, and the GXM backend draws in the same convention (Radical's projections and the Vita's Cg programs
 diff --git a/runtime/gfx/gxm/device_gxm.cpp b/runtime/gfx/gxm/device_gxm.cpp
-index 5b0e3fb..2a5b626 100644
+index 5b0e3fb..a38e41e 100644
 --- a/runtime/gfx/gxm/device_gxm.cpp
 +++ b/runtime/gfx/gxm/device_gxm.cpp
 @@ -40,16 +40,21 @@
@@ -5228,7 +5277,15 @@ index 5b0e3fb..2a5b626 100644
      // GXM hands the previous buffer back for rendering when this returns, so it must not
      // return before the new buffer has latched, even without pacing: else a fast present
      // renders into the buffer still being scanned out.
-@@ -722,6 +751,14 @@ public:
+@@ -705,6 +734,7 @@ double g_frame_gpu_wait = 0;  // the same waits, for take_frame_figures
+ double g_clear_seconds = 0;   // create_buffer's clearing of new buffers (uncached memory), this frame
+ void add_gpu_wait(double seconds) {
+     g_gpu_wait += seconds;
++    gpu_wait_total() += seconds;
+     if (!profile::excluding()) g_frame_gpu_wait += seconds;  // the frame's column: as its work, less test tooling
+ }
+ 
+@@ -722,6 +752,14 @@ public:
          back_ = (back_ + 1) % kDisplayBuffers;
      }
      ~GxmDevice() override { shutdown(); }
@@ -5243,7 +5300,7 @@ index 5b0e3fb..2a5b626 100644
  
      std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
      std::unique_ptr<Texture> create_cubemap(const TextureDesc& desc, const CubeReader& read) override;
-@@ -982,6 +1019,7 @@ private:
+@@ -982,6 +1020,7 @@ private:
  
      // Display.
      void* display_data_[kDisplayBuffers] = {};
@@ -5251,7 +5308,7 @@ index 5b0e3fb..2a5b626 100644
      SceGxmColorSurface display_surface_[kDisplayBuffers];
      SceGxmSyncObject* display_sync_[kDisplayBuffers] = {};
      void* display_depth_data_ = nullptr;
-@@ -1704,6 +1742,7 @@ void GxmDevice::shutdown() {
+@@ -1704,6 +1743,7 @@ void GxmDevice::shutdown() {
          end_scene();
          sceGxmFinish(ctx_);
      }
@@ -5259,7 +5316,7 @@ index 5b0e3fb..2a5b626 100644
      if (gxm_up_) sceGxmDisplayQueueFinish();
      // Patched programs first, then registrations, then the patcher.
      for (ProgramRelease& r : program_releases_) release_programs(r);
-@@ -1932,7 +1971,8 @@ size_t GxmDevice::query_kernel_cdram_free() const {
+@@ -1932,7 +1972,8 @@ size_t GxmDevice::query_kernel_cdram_free() const {
      std::memset(&fm, 0, sizeof fm);
      fm.size = sizeof fm;
      size_t kfree = SIZE_MAX;
@@ -5269,7 +5326,7 @@ index 5b0e3fb..2a5b626 100644
      if (heaps_[0]) {
          const size_t cap_rem = heaps_[0]->cap_remaining();
          if (cap_rem != SIZE_MAX) kfree = std::min(kfree, cap_rem);
-@@ -1994,6 +2034,20 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback,
+@@ -1994,6 +2035,20 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback,
          }
          if (p) return record(p, 0);
      } else {
@@ -5290,7 +5347,7 @@ index 5b0e3fb..2a5b626 100644
          if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) return record(p, heap);
      }
      if (fallback && heap == 0) {
-@@ -4771,6 +4825,8 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
+@@ -4771,6 +4826,8 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
  // --- frame -----------------------------------------------------------------------------------
  
  void GxmDevice::present(int vsync) {
@@ -5299,7 +5356,7 @@ index 5b0e3fb..2a5b626 100644
      // The back buffer gets a scene even if nothing drew into it this frame, so the display
      // queue's synchronisation sees it written. The renderer's target and viewport stay.
      GxmTexture *c = color_, *d = depth_;
-@@ -5361,7 +5417,8 @@ FreeMemory free_memory() {
+@@ -5361,7 +5418,8 @@ FreeMemory free_memory() {
      std::memset(&fm, 0, sizeof fm);
      fm.size = sizeof fm;
      if (sceKernelGetFreeMemorySize(&fm) >= 0) {
@@ -5309,7 +5366,7 @@ index 5b0e3fb..2a5b626 100644
          f.kernel_user = clamp_kernel_free_bytes(uint32_t(fm.size_user));
      }
      f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
-@@ -5420,6 +5477,122 @@ double take_gpu_wait_seconds() {
+@@ -5420,6 +5478,122 @@ double take_gpu_wait_seconds() {
  
  void set_common_dialog_active(bool active) { g_common_dialog_active = active; }
  
@@ -6984,6 +7041,64 @@ index a9a0975..f54b937 100644
      bool use_physical_properties = false;
      // Camera.depthTextureMode (DepthTextureMode flags: 1 Depth, 2 DepthNormals, 4 MotionVectors); never serialized.
      // Depth sets _CameraDepthTexture before the camera draws (render::camera_depth_texture).
+diff --git a/runtime/render/dynamic_scale.h b/runtime/render/dynamic_scale.h
+new file mode 100644
+index 0000000..c97087e
+--- /dev/null
++++ b/runtime/render/dynamic_scale.h
+@@ -0,0 +1,52 @@
++#pragma once
++// RADICAL_RENDER_SCALE_MIN: the render scale goes down, a step at a time and not under it, while the GPU sets the pace,
++// and up again when it no longer does (docs/run-harness.md). The step up is a guess, since a GPU that keeps up doesn't
++// say by how much: one that proves wrong makes the next wait twice as long, so a steady scene doesn't switch back and
++// forth.
++#include <algorithm>
++
++namespace radical::render {
++
++struct DynamicScale {
++    static constexpr float kStep = 1.0f / 16;
++    static constexpr double kWindow = 0.4;      // seconds looked at before each decision
++    static constexpr double kHoldMin = 3, kHoldMax = 48;  // seconds without GPU waits before a step up
++
++    float top = 1, least = 1, scale = 1;
++    double time = 0, wait = 0;  // of the window
++    int frames = 0;
++    double quiet = 0, hold = kHoldMin, since_up = 1e9;
++
++    void init(float from, float to) { top = scale = from, least = std::min(from, to); }
++
++    // Once a frame: how long the last one took and how much of that it waited for the GPU, in seconds.
++    float update(double frame, double gpu_wait) {
++        if (least >= top || frame <= 0 || frame > 0.15) return scale;  // off, or a load
++        frames++, time += frame, wait += gpu_wait, since_up += frame;
++        if (time < kWindow) return scale;
++        const double each = time / frames, waited = wait / frames;
++        const double window = time;
++        frames = 0, time = wait = 0;
++        // At the display's own rate the wait is for the display.
++        const bool bound = each > 0.0185 && waited > 0.0015;
++        if (bound) {
++            quiet = 0;
++            if (scale > least) {
++                if (since_up < 2 * kHoldMin) hold = std::min(kHoldMax, hold * 2);  // the last step up was a mistake
++                scale = std::max(least, scale - kStep);
++            }
++            since_up = 1e9;
++            return scale;
++        }
++        quiet += window;
++        if (scale < top && quiet >= hold) {
++            scale = std::min(top, scale + kStep);
++            quiet = since_up = 0;
++        } else if (scale >= top && quiet > kHoldMax) {
++            hold = kHoldMin;
++        }
++        return scale;
++    }
++};
++
++}  // namespace radical::render
 diff --git a/runtime/render/formats.cpp b/runtime/render/formats.cpp
 index 6acd12a..c729bd8 100644
 --- a/runtime/render/formats.cpp
@@ -7162,7 +7277,7 @@ index 3f29dd9..31d9969 100644
      if (!parse_cg_programs(text, read_in_folder, &folder, programs, error)) {
          error = manifest + ": " + error;
 diff --git a/runtime/render/renderer.cpp b/runtime/render/renderer.cpp
-index 0d0b654..7cbe1ed 100644
+index 0d0b654..6075c5a 100644
 --- a/runtime/render/renderer.cpp
 +++ b/runtime/render/renderer.cpp
 @@ -1,6 +1,7 @@
@@ -7173,7 +7288,15 @@ index 0d0b654..7cbe1ed 100644
  #include <algorithm>
  #include <atomic>
  #include <cctype>
-@@ -39,7 +40,10 @@
+@@ -28,6 +29,7 @@
+ #include "player/report.h"
+ #include "player/timing.h"
+ #include "render/camera.h"
++#include "render/dynamic_scale.h"
+ #include "render/formats.h"
+ #include "render/geometry_pool.h"
+ #include "render/image.h"
+@@ -39,7 +41,10 @@
  #include "render/sprite.h"
  #include "render/texture_pack.h"
  #include "render/ui.h"
@@ -7184,7 +7307,7 @@ index 0d0b654..7cbe1ed 100644
  #include "render/renderer_internal.h"
  
  #ifdef __vita__
-@@ -314,13 +318,21 @@ void trim_temporary_pool() {
+@@ -314,13 +319,21 @@ void trim_temporary_pool() {
      }
  }
  
@@ -7207,7 +7330,7 @@ index 0d0b654..7cbe1ed 100644
          g_target_rt = rt;
      } else {
          dev->set_render_target(nullptr, nullptr);
-@@ -478,7 +490,7 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
+@@ -478,7 +491,7 @@ bool hdr_through_temporary(const Camera* cam, const RenderTexture* target) {
  // mid-frame.
  bool hdr_screen_through_temporary(const Camera* cam) {
      if (!cam || camera_hdr_format(cam) == fmt::None || !blit_material()) return false;
@@ -7216,7 +7339,47 @@ index 0d0b654..7cbe1ed 100644
      gfx::Device* dev = device();
      if (!dev || !dev->grabs()) return false;
      int w, h;
-@@ -1331,7 +1343,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
+@@ -1252,15 +1265,30 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
+     return false;
+ }
+ 
+-float render_scale() {
+-    static bool parsed = false;
+-    static float scale = 1.0f;
+-    if (!parsed) {
+-        parsed = true;
+-        scale = parse_render_scale(std::getenv("RADICAL_RENDER_SCALE"));
+-        if (scale < 1.0f) RLOG("render", "RADICAL_RENDER_SCALE=%.3f", scale);
+-    }
+-    return scale;
++DynamicScale& dynamic_scale() {
++    static DynamicScale d = [] {
++        DynamicScale s;
++        const float scale = parse_render_scale(std::getenv("RADICAL_RENDER_SCALE"));
++        const char* least = std::getenv("RADICAL_RENDER_SCALE_MIN");
++        s.init(scale, least && *least ? parse_render_scale(least) : scale);
++        if (scale < 1.0f) RLOG("render", "RADICAL_RENDER_SCALE=%.3f, at least %.3f", scale, s.least);
++        return s;
++    }();
++    return d;
++}
++
++float render_scale() { return dynamic_scale().scale; }
++
++// Before a frame's cameras draw.
++void update_render_scale() {
++    static double last_time = 0, last_wait = 0;
++    DynamicScale& d = dynamic_scale();
++    if (d.least >= d.top) return;
++    const double now = platform::now(), wait = gfx::gpu_wait_total();
++    const float before = d.scale;
++    if (last_time > 0) d.update(now - last_time, wait - last_wait);
++    last_time = now, last_wait = wait;
++    if (d.scale != before) RLOG("render", "frame %d: render scale %.3f -> %.3f", int(g_frame), before, d.scale);
+ }
+ 
+ // The sky is a direction field. Draw the inside of a unit cube with the camera's rotation and lens, independent
+@@ -1331,7 +1359,7 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
  
  void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false) {
      const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
@@ -7225,7 +7388,7 @@ index 0d0b654..7cbe1ed 100644
      if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
      else if (cf == 3 || fresh_depth) dev->clear(false, bg, true, 0.0f, true, 0);
      if (cf == 1) draw_skybox(dev, cam);
-@@ -1391,6 +1403,69 @@ Rect pixel_viewport() { return g_pixel_viewport; }
+@@ -1391,6 +1419,69 @@ Rect pixel_viewport() { return g_pixel_viewport; }
  
  void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
  
@@ -7295,7 +7458,15 @@ index 0d0b654..7cbe1ed 100644
  void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
      static int64_t g_render_frame_stamp = 0;
      const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
-@@ -1419,7 +1494,81 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1400,6 +1491,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+     }
+     if (dev && !dev->pump_events()) player::state.quit_requested = true;
+     make_rings(dev);
++    update_render_scale();
+     {
+         static profile::Counter* const c_prep_canv = profile::counter("render: prepare_canvases");
+         profile::Scope sc(c_prep_canv);
+@@ -1419,7 +1511,81 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
          if (ta != tb) return ta;
          return camera_depth_order_less(a, b);
      });
@@ -7377,7 +7548,7 @@ index 0d0b654..7cbe1ed 100644
      if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);
      if (gfx::gpu_cost::enabled()) gfx::gpu_cost::begin_frame(g_frame);
      RenderTexture* saved_active = g_active;
-@@ -1443,13 +1592,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1443,13 +1609,14 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              Camera* c = cams[j];
              if (!live_camera(c) || live_target(c) != nullptr) continue;
              int eff = hooks.image_effect_count ? hooks.image_effect_count(c) : 0;
@@ -7393,7 +7564,7 @@ index 0d0b654..7cbe1ed 100644
      bool drew_to_backbuffer = false;
      auto flush_screen_accum = [&]() {
          if (screen_accum && !screen_accum->is_destroyed()) {
-@@ -1472,6 +1622,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1472,6 +1639,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              release_temporary(screen_accum);
          }
          screen_accum = nullptr;
@@ -7401,7 +7572,7 @@ index 0d0b654..7cbe1ed 100644
      };
      auto covers_whole_screen = [&](const Rect& pr) {
          if (!dev) return true;
-@@ -1494,6 +1645,15 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1494,6 +1662,15 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              dev->clear(true, zero, false, 0.0f, false, 0);
          }
      };
@@ -7417,7 +7588,7 @@ index 0d0b654..7cbe1ed 100644
      for (size_t ci = 0; ci < cams.size(); ci++) {
          Camera* cam = cams[ci];
          // Earlier cameras' callbacks (OnPreRender/OnPostRender/OnRenderImage) may have destroyed or disabled this camera.
-@@ -1544,13 +1704,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1544,13 +1721,16 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
              target = live_target(cam);
              scene = target;
@@ -7436,7 +7607,7 @@ index 0d0b654..7cbe1ed 100644
              int scaled_w = cam_w, scaled_h = cam_h;
              if (scale_camera) compute_scaled_rt_size(cam_w, cam_h, rscale, 16, scaled_w, scaled_h);
              const bool use_scaled = scale_camera && (scaled_w < cam_w || scaled_h < cam_h);
-@@ -1560,11 +1723,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1560,11 +1740,22 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                      if (full_screen) {
                          release_temporary(screen_accum);
                          screen_accum = nullptr;
@@ -7460,7 +7631,7 @@ index 0d0b654..7cbe1ed 100644
                      if (!clears_color && screen_accum && full_screen) {
                          src = screen_accum;
                          screen_accum = nullptr;
-@@ -1663,7 +1837,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1663,7 +1854,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
              // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
              // are screen-sized and use the camera's pixel rect directly.
@@ -7470,7 +7641,7 @@ index 0d0b654..7cbe1ed 100644
              if (need_prepass) {
                  sc_setup.reset();
                  render_legacy_shadow(cam, items);
-@@ -1713,6 +1888,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1713,6 +1905,23 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
              touch_gl();
              continue;
          }
@@ -7494,7 +7665,7 @@ index 0d0b654..7cbe1ed 100644
          items.clear();  // the page copies its draws held go before the queue does
          end_of_camera(cam);
          if (hooks.render_object) {
-@@ -1859,6 +2051,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
+@@ -1859,6 +2068,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
          gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
          render_overlay_canvases();
      }
@@ -8128,7 +8299,7 @@ index 3ca3ed8..4e6eb4d 100644
                          float ux = px, uy = py;
                          if (pack_rot == 1) ux = -px;
 diff --git a/runtime/render/texture.cpp b/runtime/render/texture.cpp
-index 802e095..34d3d68 100644
+index 802e095..971552d 100644
 --- a/runtime/render/texture.cpp
 +++ b/runtime/render/texture.cpp
 @@ -782,7 +782,8 @@ namespace {
@@ -8150,6 +8321,24 @@ index 802e095..34d3d68 100644
  gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool allow_staged_retry) {
      const bool optional_prewarm = fast_memory_only || no_reclaim;
      std::optional<FirstUploadTimer> first_upload;
+@@ -1339,6 +1342,17 @@ Object* load_render_texture(serialize::ObjectHandle h) {
+     rt->name = std::move(d.name);
+     rt->width = d.width;
+     rt->height = d.height;
++    // RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=n: a render texture among the game's assets is at most this high, its shape
++    // kept (a video's screen, made for a PC's, is 8 MiB at 1920x1080).
++    static const int most = [] {
++        const char* e = std::getenv("RADICAL_RENDER_TEXTURE_ASSET_HEIGHT");
++        return e ? std::atoi(e) : 0;
++    }();
++    if (most > 0 && rt->height > most) {
++        rt->width = std::max(1, int(int64_t(rt->width) * most / rt->height));
++        rt->height = most;
++        RLOG("texture", "render texture '%s' (%dx%d) made %dx%d", rt->name.c_str(), d.width, d.height, rt->width, rt->height);
++    }
+     rt->color_format = d.color_format;
+     rt->depth_format = d.depth_format;
+     rt->use_mipmap = d.use_mipmap;
 diff --git a/runtime/render/texture_subst_manifest.cpp b/runtime/render/texture_subst_manifest.cpp
 index 0e442ef..768ef2a 100644
 --- a/runtime/render/texture_subst_manifest.cpp
