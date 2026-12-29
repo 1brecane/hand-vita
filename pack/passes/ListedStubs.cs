@@ -24,7 +24,7 @@ static class ListedStubs
                 n++;
             }
         }
-        return n + CoachTries(module, log) + MouseWhenPresent(module, log) + OneLanguage(module, log) + SaveIndex(module, log) + Listeners(module, log)
+        return n + CoachTries(module, log) + MouseWhenPresent(module, log) + CoachStops(module, log) + OneLanguage(module, log) + SaveIndex(module, log) + Listeners(module, log)
             + DelayedActions(module, log) + TextScratch(module, log);
     }
 
@@ -43,6 +43,27 @@ static class ListedStubs
                 n++;
             }
         return n;
+    }
+
+    // The coach's tips come in batches from a list something else may empty meanwhile (leaving a level). The original then
+    // reads its first element every frame, and logs an error every frame: 10 ms each on the Vita. The batch ends instead.
+    static int CoachStops(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition type = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "ContractorInsightManager");
+        MethodDefinition m = type == null ? null : type.Methods.FirstOrDefault(x => x.HasBody && x.Name == "DisplayNextInsight");
+        if (m == null) return 0;
+        FieldDefinition list = type.Fields.First(f => f.Name == "contractorInsightInfos"), going = type.Fields.First(f => f.Name == "batchDisplayInProgress");
+        var count = type.Methods.Where(x => x.HasBody).SelectMany(x => x.Body.Instructions).Select(i => i.Operand as MethodReference)
+            .First(r => r != null && r.Name == "get_Count" && r.DeclaringType.FullName == list.FieldType.FullName);
+        var il = m.Body.GetILProcessor();
+        var first = m.Body.Instructions[0];
+        foreach (var i in new[] { il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, list),
+                                  il.Create(Mono.Cecil.Cil.OpCodes.Callvirt, count), il.Create(Mono.Cecil.Cil.OpCodes.Brtrue, first),
+                                  il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0), il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0),
+                                  il.Create(Mono.Cecil.Cil.OpCodes.Stfld, going), il.Create(Mono.Cecil.Cil.OpCodes.Ret) })
+            il.InsertBefore(first, i);
+        log.Add("COACH stops on an empty list in " + m.FullName);
+        return 1;
     }
 
     // Choosing a save takes a thousand quests' listeners off GameRunManager's lists, the oldest first, and each removal
