@@ -4,7 +4,8 @@
 cd "$(dirname "$0")/.." || exit 1
 P=$PWD/work/prova-salva; mkdir -p "$P/shots"
 [ "$1" = nuova ] && rm -rf "$P/sandbox"
-export RADICAL_SCENE_PREWARM=0 RADICAL_FIXED_DISPLAY=960x544 RADICAL_TEXTURE_SUBST=$PWD/work/immagini/manifest.bin RADICAL_FIXED_DT=0.0166667 \
+# hidden: the scripted buttons count whatever window is in front
+export RADICAL_WINDOW=${RADICAL_WINDOW:-hidden} RADICAL_SCENE_PREWARM=0 RADICAL_FIXED_DISPLAY=960x544 RADICAL_TEXTURE_SUBST=${RADICAL_TEXTURE_SUBST:-$PWD/work/immagini/manifest.bin} RADICAL_FIXED_DT=0.0166667 \
   RADICAL_INPUT_SCRIPT=${SCRIPT:-$PWD/tools/cammina.txt} RADICAL_VSYNC=0 RADICAL_RENDER_PROBE_DIR=$P/shots RADICAL_RENDER_SHOT=${SHOTS:-700,1885}
 timeout ${LIMITE:-110} tools/gioca.sh --work prova-salva --frames "${FRAMES:-1900}" | cut -c1-120; cp work/play/log.txt "$P/log.txt"
 grep -aE '^E .*(Serializ|[Ss]ave|metadata)' "$P/log.txt" | cut -c1-260 | sort | uniq -c

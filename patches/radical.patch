@@ -23,7 +23,7 @@ index caeec64..7382010 100644
  | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 verification when loading from a texture substitution pack (`open_for_data`). Default is off for bound packs (staged data carrying `radical-textures.required`, whose manifest SHA-256 and container sizes are verified at open) and on for unbound packs. Set to `1` to force per-texture stored-byte SHA-256 checks on bound packs, or `0` to skip them on unbound packs. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
  | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader discovery and warm-up during scene loading. The renderer stops preallocating post-effect render textures and releases temporary targets after more than 15 idle frames (`trim_temporary_pool`). On Vita it also disables lazy shader program layout. | `runtime/render/shader.cpp` (`shader_prewarm_postfx_enabled`) |
 diff --git a/docs/run-harness.md b/docs/run-harness.md
-index eefd0bf..2313fe1 100644
+index eefd0bf..298822f 100644
 --- a/docs/run-harness.md
 +++ b/docs/run-harness.md
 @@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
@@ -34,10 +34,11 @@ index eefd0bf..2313fe1 100644
  | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
  | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
  | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
-@@ -43,6 +44,9 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -43,6 +44,10 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
++| `RADICAL_PROFILE_HITCH_MS=<ms>` (with `RADICAL_PROFILE=1`) | one `I profile hitch` line for each frame of at least that long and under a second: the seven scopes with the most self time | `runtime/core/profile.cpp` |
 +| `RADICAL_ONE_LANGUAGE=0` | reads I2 Localization's texts in every language even when the game has them in files | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_WINDOWS_PAD_MAPS=0` | reads Rewired's controller maps for every platform, not only Windows' (`WindowsPlayer` only) | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=<n>` | a render texture among the game's assets is at most this high, its shape kept | `runtime/render/texture.cpp` |
@@ -4899,6 +4900,39 @@ index 0000000..dbf33e3
 +}
 +
 +}  // namespace radical::lent_cdram
+diff --git a/runtime/core/profile.cpp b/runtime/core/profile.cpp
+index cf4ab25..3c917c4 100644
+--- a/runtime/core/profile.cpp
++++ b/runtime/core/profile.cpp
+@@ -265,6 +265,28 @@ double frame_end(int frame, double work_ms, int top) {
+             RLOG("profile", "  %8.2f ms self %26llu calls  (%zu more counters)", rest_self, (unsigned long long)rest_calls,
+                  g_frame_counters.size() - size_t(top));
+     }
++    // RADICAL_PROFILE_HITCH_MS=<ms>: a frame of that long, and under a second (a load), gets one line: what took it.
++    static const double hitch_ms = [] {
++        const char* v = std::getenv("RADICAL_PROFILE_HITCH_MS");
++        return v ? std::atof(v) : 0.0;
++    }();
++    static int hitches = 0;
++    if (hitch_ms > 0 && frame > 0 && work_ms >= hitch_ms && work_ms < 1000 && hitches < 1500) {
++        hitches++;
++        const size_t n = std::min<size_t>(7, g_frame_counters.size());
++        std::partial_sort(g_frame_counters.begin(), g_frame_counters.begin() + long(n), g_frame_counters.end(),
++                          [](Counter* a, Counter* b) { return a->frame_self_ns > b->frame_self_ns; });
++        std::string line;
++        char one[160];
++        for (size_t i = 0; i < n; i++) {
++            const Counter* c = g_frame_counters[i];
++            std::snprintf(one, sizeof one, "; %.0f %s x%llu", double(c->frame_self_ns) * 1e-6, c->name,
++                          (unsigned long long)c->frame_calls);
++            line += one;
++        }
++        RLOG("profile", "hitch, frame %d: %.0f ms, %.0f outside the scopes%s", frame, work_ms,
++             work_ms - double(g_frame_covered_ns) * 1e-6, line.c_str());
++    }
+     const double covered_ms = double(g_frame_covered_ns) * 1e-6;
+     g_frame_serial++;
+     g_frame_counters.clear();
 diff --git a/runtime/dn2cpp/dn2cpp_nrbf.cpp b/runtime/dn2cpp/dn2cpp_nrbf.cpp
 index 6d1a642..2864937 100644
 --- a/runtime/dn2cpp/dn2cpp_nrbf.cpp
