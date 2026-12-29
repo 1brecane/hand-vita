@@ -23,7 +23,7 @@ index caeec64..7382010 100644
  | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 verification when loading from a texture substitution pack (`open_for_data`). Default is off for bound packs (staged data carrying `radical-textures.required`, whose manifest SHA-256 and container sizes are verified at open) and on for unbound packs. Set to `1` to force per-texture stored-byte SHA-256 checks on bound packs, or `0` to skip them on unbound packs. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
  | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader discovery and warm-up during scene loading. The renderer stops preallocating post-effect render textures and releases temporary targets after more than 15 idle frames (`trim_temporary_pool`). On Vita it also disables lazy shader program layout. | `runtime/render/shader.cpp` (`shader_prewarm_postfx_enabled`) |
 diff --git a/docs/run-harness.md b/docs/run-harness.md
-index eefd0bf..294d4e9 100644
+index eefd0bf..0afb9a0 100644
 --- a/docs/run-harness.md
 +++ b/docs/run-harness.md
 @@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
@@ -34,10 +34,11 @@ index eefd0bf..294d4e9 100644
  | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
  | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
  | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
-@@ -43,6 +44,11 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -43,6 +44,12 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
++| `RADICAL_PROFILE_EVENT_MS=<ms>` (with `RADICAL_PROFILE=1`) | one `I profile slow:` line for each `Instantiate` (the prefab) and coroutine step (its class) that took at least that long | `runtime/core/profile.cpp` |
 +| `RADICAL_PROFILE_HITCH_MS=<ms>` (with `RADICAL_PROFILE=1`) | one `I profile hitch` line for each frame of at least that long and under a second: the seven scopes with the most self time | `runtime/core/profile.cpp` |
 +| `RADICAL_ONE_LANGUAGE=0` | reads I2 Localization's texts in every language even when the game has them in files | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_WINDOWS_PAD_MAPS=0` | reads Rewired's controller maps for every platform, not only Windows' (`WindowsPlayer` only) | `runtime/assets/managed_fields.cpp` |
@@ -46,7 +47,7 @@ index eefd0bf..294d4e9 100644
  | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
  | `RADICAL_GPU_PROFILE=gpu` or `gpu-split` | On PS Vita, `gpu` logs hardware scene times (`gxm-gpu-profile`). Limit the interval with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`. The `gpu-split` mode inserts extra scene boundaries to isolate passes. Measure normal frame times separately with profiling off. | `runtime/gfx/gxm/device_gxm.cpp` |
  | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277). On the Vita, `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` limits the log's CPU-submit summary (per-draw stage times, what draws change, `sceGxmBeginScene`/`sceGxmEndScene` per scene) to those frames | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
-@@ -60,7 +66,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -60,7 +67,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
  | `RADICAL_FIRST_USE_TRACE=<file>` | the first-use trace: what the game loads, the texels it reads, the shader variants it makes and the audio banks it opens after a scene's own objects are in ("First-use lists" below) | `runtime/player/first_use.cpp` |
  | `RADICAL_FIRST_USE=<file>` or `=none` | the first-use list to load with each listed scene; unset, `<data>/radical-first-use.txt` when the data folder has one; `none` or `0` turns it off | `runtime/player/first_use.cpp` |
@@ -5008,7 +5009,7 @@ index 0000000..dbf33e3
 +
 +}  // namespace radical::lent_cdram
 diff --git a/runtime/core/profile.cpp b/runtime/core/profile.cpp
-index cf4ab25..3c917c4 100644
+index cf4ab25..384d51a 100644
 --- a/runtime/core/profile.cpp
 +++ b/runtime/core/profile.cpp
 @@ -265,6 +265,28 @@ double frame_end(int frame, double work_ms, int top) {
@@ -5040,6 +5041,71 @@ index cf4ab25..3c917c4 100644
      const double covered_ms = double(g_frame_covered_ns) * 1e-6;
      g_frame_serial++;
      g_frame_counters.clear();
+@@ -272,6 +294,24 @@ double frame_end(int frame, double work_ms, int top) {
+     return covered_ms;
+ }
+ 
++uint64_t Event::threshold_ns() {
++    static const uint64_t ns = [] {
++        const char* v = std::getenv("RADICAL_PROFILE_EVENT_MS");
++        return v && enabled() ? uint64_t(std::max(0.0, std::atof(v)) * 1e6) : uint64_t(0);
++    }();
++    return ns;
++}
++
++uint64_t Event::now() { return now_ns(); }
++
++void Event::end() const {
++    const uint64_t took = now_ns() - start_ns_;
++    static int left = 1200;
++    if (took < threshold_ns() || !on_main() || left <= 0) return;
++    left--;
++    RLOG("profile", "slow: %s %s, %.0f ms", kind_, name_.c_str(), double(took) * 1e-6);
++}
++
+ Counter* counter(const char* name);
+ 
+ namespace {
+diff --git a/runtime/core/profile.h b/runtime/core/profile.h
+index 794968f..3934b14 100644
+--- a/runtime/core/profile.h
++++ b/runtime/core/profile.h
+@@ -9,6 +9,7 @@
+ // Scope is one load of a flag.
+ #pragma once
+ 
++#include <string>
+ #include <atomic>
+ #include <cstdint>
+ 
+@@ -107,6 +108,27 @@ private:
+     uint64_t excluded_start_ns_ = 0, child_frame_ns_ = 0;
+ };
+ 
++// RADICAL_PROFILE_EVENT_MS=<ms> (with RADICAL_PROFILE=1): names one piece of work in the log when it took at least
++// that long, what is inside it included, for work whose counter is shared by many (which prefab, which coroutine).
++class Event {
++public:
++    // `kind` and `name` are read only when the event is slow, as it ends.
++    Event(const char* kind, const std::string& name) : kind_(kind), name_(name), start_ns_(threshold_ns() ? now() : 0) {}
++    ~Event() {
++        if (start_ns_) end();
++    }
++    Event(const Event&) = delete;
++    Event& operator=(const Event&) = delete;
++
++private:
++    static uint64_t threshold_ns();
++    static uint64_t now();
++    void end() const;
++    const char* kind_;
++    const std::string& name_;
++    uint64_t start_ns_;
++};
++
+ // Test tooling inside a frame (the screenshots' read-back and encoding), on the main thread: its time
+ // is left out of every per-frame figure, so they all share the frame's boundaries. The frame's work
+ // (player::stats, work_ms) is less it; the GXM columns (gpu_wait_ms, the blocks, the clears) leave out
 diff --git a/runtime/dn2cpp/dn2cpp_nrbf.cpp b/runtime/dn2cpp/dn2cpp_nrbf.cpp
 index 6d1a642..2864937 100644
 --- a/runtime/dn2cpp/dn2cpp_nrbf.cpp
@@ -7350,6 +7416,18 @@ index 9dbb091..5b94fa9 100644
  bool event_hash_enabled() { return event_hash_mode() != 0; }
  
  void note_delivered_callback(EventKind kind, int32_t self_col_id, int32_t other_col_id, int32_t target_go_id) {
+diff --git a/runtime/player/coroutines.cpp b/runtime/player/coroutines.cpp
+index 4585c45..8dedeb0 100644
+--- a/runtime/player/coroutines.cpp
++++ b/runtime/player/coroutines.cpp
+@@ -142,6 +142,7 @@ bool call_enumerator_move_next(Il2CppObject* en) {
+     const MethodInfo* m = e.move_next;
+     if (!m) return false;
+     Il2CppObject* res = nullptr;
++    profile::Event slow("coroutine", e.move_next_what);
+     if (!managed::invoke(m, en, nullptr, e.move_next_what.c_str(), &res)) return false;
+     if (!res) return false;
+     return *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(res) + managed::object_header_size()) != 0;
 diff --git a/runtime/player/director.cpp b/runtime/player/director.cpp
 index 57049cf..902175c 100644
 --- a/runtime/player/director.cpp
@@ -7595,7 +7673,7 @@ index 41f7dc0..e165afe 100644
  
  // ---- The trace -------------------------------------------------------------------------------------------------
 diff --git a/runtime/player/player.cpp b/runtime/player/player.cpp
-index 5db5eb2..8789e7d 100644
+index 5db5eb2..44f849a 100644
 --- a/runtime/player/player.cpp
 +++ b/runtime/player/player.cpp
 @@ -50,6 +50,7 @@
@@ -7654,7 +7732,17 @@ index 5db5eb2..8789e7d 100644
  }
  
  void probe_progress(const std::string& when) { report::probe(when); }
-@@ -3576,6 +3604,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
+@@ -3466,6 +3494,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
+     } else if (auto* comp = fast_object_cast<Component>(original); comp && comp->game_object) {
+         root_go = comp->game_object;
+     }
++    static const std::string kNoName = "(not a GameObject)";
++    const std::string event_name = root_go && profile::enabled() ? root_go->name : std::string();
++    profile::Event slow("Instantiate", root_go ? event_name : kNoName);
+ 
+     // Single non-GameObject clone (e.g. ScriptableObject asset).
+     if (!root_go) {
+@@ -3576,6 +3607,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                      dc->culling_mask = sc->culling_mask;
                      dc->allow_hdr = sc->allow_hdr;
                      dc->rendering_path = sc->rendering_path;
@@ -7663,7 +7751,7 @@ index 5db5eb2..8789e7d 100644
                      dc->field_of_view = sc->field_of_view;
                      dc->aspect = sc->aspect;
                      dc->use_physical_properties = sc->use_physical_properties;
-@@ -3892,6 +3922,16 @@ void destroy_immediate(Object* obj) {
+@@ -3892,6 +3925,16 @@ void destroy_immediate(Object* obj) {
          auto* root = static_cast<GameObject*>(obj);
          std::vector<GameObject*> tree;
          collect_hierarchy(root, tree);
@@ -7680,7 +7768,7 @@ index 5db5eb2..8789e7d 100644
          std::vector<int32_t> tree_ids;
          std::vector<MonoBehaviour*> scripts_in_tree;
          tree_ids.reserve(tree.size());
-@@ -4347,6 +4387,30 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4347,6 +4390,30 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          return stats;
      }
      if (g_unloading_unused) return stats;
@@ -7711,7 +7799,7 @@ index 5db5eb2..8789e7d 100644
      g_unloading_unused = true;
      struct Guard {
          ~Guard() { g_unloading_unused = false; }
-@@ -4363,6 +4427,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4363,6 +4430,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          t_stage = now;
      };
  
@@ -7725,7 +7813,7 @@ index 5db5eb2..8789e7d 100644
      // Snapshot all live objects once and classify into unconditional roots vs unload candidates.
      std::vector<Object*> all;
      {
-@@ -4371,12 +4442,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4371,12 +4445,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          for (Object* o : snap)
              if (!o->destroying && !o->destroyed) all.push_back(o);
      }
@@ -7739,7 +7827,7 @@ index 5db5eb2..8789e7d 100644
      static const bool slot_marks = env_switch("RADICAL_UNLOAD_SLOT_MARKS", true);
      uint32_t slot_end = 0;
      std::vector<Object*> by_slot;
-@@ -4399,8 +4465,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4399,8 +4468,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
  
      std::vector<Object*> candidates;
      std::vector<Object*> work;
@@ -7748,7 +7836,7 @@ index 5db5eb2..8789e7d 100644
  
      auto mark_alive = [&](Object* target) {
          if (!target || target->destroying || target->destroyed) return;
-@@ -4470,6 +4534,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4470,6 +4537,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          }
      }
  
@@ -7756,7 +7844,7 @@ index 5db5eb2..8789e7d 100644
      if (candidates.empty()) {
          gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
          return stats;
-@@ -4675,7 +4740,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4675,7 +4743,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
           "%zu prefab, %zu other), kept %zu in %.2f ms%s (%zu objects; classify %.1f, mark %.1f, gc %.1f, retire %.1f ms)",
           where ? where : "script", stats.unloaded, stats.textures, stats.sprites, stats.materials, stats.meshes,
           stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
@@ -7765,7 +7853,7 @@ index 5db5eb2..8789e7d 100644
      return stats;
  }
  
-@@ -5390,6 +5455,35 @@ int run(const Options& options) {
+@@ -5390,6 +5458,35 @@ int run(const Options& options) {
              player_loop::run_to(player_loop::Native::FinishFrameRendering);
              render_cameras(where);
          }
@@ -7801,7 +7889,7 @@ index 5db5eb2..8789e7d 100644
          player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
          {
              static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
-@@ -5464,6 +5558,7 @@ int run(const Options& options) {
+@@ -5464,6 +5561,7 @@ int run(const Options& options) {
  #ifdef RADICAL_PHYSICS3D
      physics3d::shutdown();
  #endif

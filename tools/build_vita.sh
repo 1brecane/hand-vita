@@ -18,6 +18,7 @@ env RADICAL_PROFILE_ICALLS=0
 env RADICAL_PROFILE_WINDOW=1000-1000000
 env RADICAL_PROFILE_WINDOW_MIN_MS=30
 env RADICAL_PROFILE_HITCH_MS=70
+env RADICAL_PROFILE_EVENT_MS=40
 env RADICAL_PROFILE_SLOW_MS=100000"
 P=work/vita/pkg; mkdir -p $P work/vita/build
 # --no-times: a file made again with the same content keeps its date here, or ninja compiles them all again.
