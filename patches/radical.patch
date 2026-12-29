@@ -23,7 +23,7 @@ index caeec64..7382010 100644
  | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 verification when loading from a texture substitution pack (`open_for_data`). Default is off for bound packs (staged data carrying `radical-textures.required`, whose manifest SHA-256 and container sizes are verified at open) and on for unbound packs. Set to `1` to force per-texture stored-byte SHA-256 checks on bound packs, or `0` to skip them on unbound packs. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
  | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader discovery and warm-up during scene loading. The renderer stops preallocating post-effect render textures and releases temporary targets after more than 15 idle frames (`trim_temporary_pool`). On Vita it also disables lazy shader program layout. | `runtime/render/shader.cpp` (`shader_prewarm_postfx_enabled`) |
 diff --git a/docs/run-harness.md b/docs/run-harness.md
-index eefd0bf..298822f 100644
+index eefd0bf..294d4e9 100644
 --- a/docs/run-harness.md
 +++ b/docs/run-harness.md
 @@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
@@ -34,17 +34,27 @@ index eefd0bf..298822f 100644
  | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
  | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
  | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
-@@ -43,6 +44,10 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -43,6 +44,11 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
 +| `RADICAL_PROFILE_HITCH_MS=<ms>` (with `RADICAL_PROFILE=1`) | one `I profile hitch` line for each frame of at least that long and under a second: the seven scopes with the most self time | `runtime/core/profile.cpp` |
 +| `RADICAL_ONE_LANGUAGE=0` | reads I2 Localization's texts in every language even when the game has them in files | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_WINDOWS_PAD_MAPS=0` | reads Rewired's controller maps for every platform, not only Windows' (`WindowsPlayer` only) | `runtime/assets/managed_fields.cpp` |
++| `RADICAL_SCENE_SKIP=<scene>:<path id>:<name>[;...]` | loads the scene without that inactive root GameObject and what is under it | `runtime/assets/scene.cpp` |
 +| `RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=<n>` | a render texture among the game's assets is at most this high, its shape kept | `runtime/render/texture.cpp` |
  | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
  | `RADICAL_GPU_PROFILE=gpu` or `gpu-split` | On PS Vita, `gpu` logs hardware scene times (`gxm-gpu-profile`). Limit the interval with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`. The `gpu-split` mode inserts extra scene boundaries to isolate passes. Measure normal frame times separately with profiling off. | `runtime/gfx/gxm/device_gxm.cpp` |
  | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277). On the Vita, `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` limits the log's CPU-submit summary (per-draw stage times, what draws change, `sceGxmBeginScene`/`sceGxmEndScene` per scene) to those frames | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
+@@ -60,7 +66,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+ | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
+ | `RADICAL_FIRST_USE_TRACE=<file>` | the first-use trace: what the game loads, the texels it reads, the shader variants it makes and the audio banks it opens after a scene's own objects are in ("First-use lists" below) | `runtime/player/first_use.cpp` |
+ | `RADICAL_FIRST_USE=<file>` or `=none` | the first-use list to load with each listed scene; unset, `<data>/radical-first-use.txt` when the data folder has one; `none` or `0` turns it off | `runtime/player/first_use.cpp` |
+-| `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: calls the game's own static methods at given frames, after checking that the save paths resolve inside `<work>/sandbox`; a `frame <n> load-scene <build index>` line loads a build scene through the engine's loader (no game method, so no allowlist entry); a `frame <n> gc-collect` line runs a full collection of the managed heap (no allowlist entry either). On the PS Vita the harness works only in a VPK built with `--vita-test-controls` (docs/vita-game.md, the host); there a run with `RADICAL_TEST_CALLS` saves in `<out>/sandbox/<product>`, the harness's sandbox, so its calls never touch the player's saves | `runtime/player/test_calls.h` |
++| `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: calls the game's own static methods at given frames, after checking that the save paths resolve inside `<work>/sandbox`; a `frame <n> load-scene <build index> [additive]` line loads a build scene through the engine's loader (no game method, so no allowlist entry); a `frame <n> gc-collect` line runs a full collection of the managed heap (no allowlist entry either). On the PS Vita the harness works only in a VPK built with `--vita-test-controls` (docs/vita-game.md, the host); there a run with `RADICAL_TEST_CALLS` saves in `<out>/sandbox/<product>`, the harness's sandbox, so its calls never touch the player's saves | `runtime/player/test_calls.h` |
+ | `RADICAL_TEST_CALLS_ALLOW=<entries>` or `=@<file>` | the methods `RADICAL_TEST_CALLS` may call, each by its exact signature (`Namespace.Class.method(iib)`: `i` int32, `b` bool; entries split by `;`, `,` or white space). Unset or empty, every call is refused: the engine allows nothing by itself, the port names what its run needs | `runtime/player/test_calls.h` |
+ 
+ The PC host resolves command-line paths against the launch directory. It also resolves `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, the path after `wav:` in `RADICAL_AUDIO`, `RADICAL_TEST_CALLS`, the path after `@` in `RADICAL_TEST_CALLS_ALLOW` and `RADICAL_ICALL_TRACE` there.
 diff --git a/hosts/linux/main.cpp b/hosts/linux/main.cpp
 index 848902e..cc102ab 100644
 --- a/hosts/linux/main.cpp
@@ -2412,10 +2422,76 @@ index 19e6f4b..93a1220 100644
  
  }  // namespace radical::assets
 diff --git a/runtime/assets/scene.cpp b/runtime/assets/scene.cpp
-index 394156c..14f5830 100644
+index 394156c..0481d9a 100644
 --- a/runtime/assets/scene.cpp
 +++ b/runtime/assets/scene.cpp
-@@ -545,6 +545,10 @@ bool load_scene(int index, LoadedScene& out) {
+@@ -540,11 +540,76 @@ void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
+     }
+ }
+ 
++// RADICAL_SCENE_SKIP=<scene>:<path id>:<name>[;...]: a root GameObject the scene is loaded without, with everything under
++// it. For what a game's authors left in a scene switched off and used by nothing (Have a Nice Death's shop holds its former
++// version whole, 13,000 objects of 28,000). Nothing is skipped unless the object with that id is a root, inactive and so named.
++std::unordered_set<int64_t> skipped_objects(ser::SerializedFile* f, const std::string& scene_path) {
++    std::unordered_set<int64_t> skip;
++    static const std::string all = [] {
++        const char* e = std::getenv("RADICAL_SCENE_SKIP");
++        return std::string(e ? e : "");
++    }();
++    size_t from = 0;
++    while (from < all.size()) {
++        const size_t end = std::min(all.find(';', from), all.size());
++        const std::string one = all.substr(from, end - from);
++        from = end + 1;
++        const size_t a = one.find(':'), b = a == std::string::npos ? a : one.find(':', a + 1);
++        if (b == std::string::npos) continue;
++        const std::string file = "/" + one.substr(0, a) + ".unity";
++        if (scene_path.size() < file.size() || scene_path.compare(scene_path.size() - file.size(), file.size(), file) != 0) continue;
++        const int64_t root = std::strtoll(one.c_str() + a + 1, nullptr, 10);
++        const std::string name = one.substr(b + 1);
++        std::unordered_set<int64_t> found;
++        std::vector<int64_t> left{root};
++        bool ok = true;
++        while (ok && !left.empty()) {
++            const int64_t id = left.back();
++            left.pop_back();
++            const ser::ObjectInfo* o = f->find(id);
++            u::GameObject go;
++            ok = o && f->object_class_id(*o) == u::GameObject::kClassId && db().load(ser::ObjectHandle{f, o}, go) && !go.components.empty();
++            if (!ok) break;
++            found.insert(id);
++            for (const u::PPtr& c : go.components)
++                if (c.file_id == 0) found.insert(c.path_id);
++            const ser::ObjectInfo* t = go.components[0].file_id == 0 ? f->find(go.components[0].path_id) : nullptr;
++            u::Transform tr;  // a RectTransform starts with the same fields
++            u::RectTransform rect;
++            const bool is_rect = t && f->object_class_id(*t) == u::RectTransform::kClassId;
++            ok = t && (is_rect ? db().load(ser::ObjectHandle{f, t}, rect)
++                               : f->object_class_id(*t) == u::Transform::kClassId && db().load(ser::ObjectHandle{f, t}, tr));
++            if (ok && id == root) ok = !go.active && go.name == name && (is_rect ? rect.father : tr.father).null();
++            if (!ok) break;
++            for (const u::PPtr& c : is_rect ? rect.children : tr.children) {
++                const ser::ObjectInfo* child = c.file_id == 0 ? f->find(c.path_id) : nullptr;
++                u::Transform ct;
++                u::RectTransform cr;
++                const bool child_rect = child && f->object_class_id(*child) == u::RectTransform::kClassId;
++                ok = child && (child_rect ? db().load(ser::ObjectHandle{f, child}, cr) : db().load(ser::ObjectHandle{f, child}, ct));
++                if (!ok) break;
++                left.push_back((child_rect ? cr.game_object : ct.game_object).path_id);
++            }
++        }
++        if (ok) {
++            RLOG("scene", "%s: loaded without '%s', %zu objects", scene_path.c_str(), name.c_str(), found.size());
++            skip.insert(found.begin(), found.end());
++        } else {
++            RWARN("scene", "%s: '%s' (path id %lld) is not the unused root expected: nothing skipped", scene_path.c_str(), name.c_str(), (long long)root);
++        }
++    }
++    return skip;
++}
++
+ bool load_scene(int index, LoadedScene& out) {
+     out = LoadedScene();
      out.file = "level" + std::to_string(index);
      const Settings& s = settings();
      if (index >= 0 && size_t(index) < s.scenes.size()) out.path = s.scenes[size_t(index)];
@@ -2426,7 +2502,38 @@ index 394156c..14f5830 100644
      ser::SerializedFile* f = db().file(out.file);
      if (!f) {
          RERROR("scene", "%s not found", out.file.c_str());
-@@ -654,6 +658,23 @@ bool load_scene(int index, LoadedScene& out) {
+@@ -580,6 +645,7 @@ bool load_scene(int index, LoadedScene& out) {
+         // in steady state.
+         ser::BlockCache::boost_shared_for_frame();
+         ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
++        const std::unordered_set<int64_t> skip = skipped_objects(f, out.path);
+         SceneLoadScope load_scope(f);
+         {
+             ser::SerializedFile* prev_file = g_loading_scene_file;
+@@ -589,6 +655,7 @@ bool load_scene(int index, LoadedScene& out) {
+                 ~SceneFileGuard() { g_loading_scene_file = prev; }
+             } file_guard{prev_file};
+             for (const ser::ObjectInfo& o : f->objects()) {
++                if (!skip.empty() && skip.count(o.path_id)) continue;
+ #ifdef RADICAL_NAVMESH
+                 if (f->object_class_id(o) == navigation::kNavMeshSettings)
+                     out.navmesh = navigation::load_settings({f, &o});
+@@ -606,6 +673,7 @@ bool load_scene(int index, LoadedScene& out) {
+         uint32_t active_joint_group = 0;
+ #endif
+         for (const ser::ObjectInfo& o : f->objects()) {
++            if (!skip.empty() && skip.count(o.path_id)) continue;
+             Object* obj = load(ser::ObjectHandle{f, &o});
+             if (!obj || obj->persistent_asset || fast_object_cast<GameObject>(obj)) continue;
+             if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
+@@ -648,12 +716,29 @@ bool load_scene(int index, LoadedScene& out) {
+                 out.standalone_objects.push_back(obj);
+             }
+         }
+-        scene_object_count = f->objects().size();
++        scene_object_count = f->objects().size() - skip.size();
+     }
+     std::stable_sort(out.scripts.begin(), out.scripts.end(),
                       [](const MonoBehaviour* a, const MonoBehaviour* b) { return a->execution_order < b->execution_order; });
      RLOG("scene", "%s (%s): %zu objects, %zu GameObjects, %zu scripts", out.file.c_str(), out.path.c_str(),
           scene_object_count, out.game_objects.size(), out.scripts.size());
@@ -8086,6 +8193,42 @@ index 869c231..0fb8fb8 100644
      if (g_window_first < 0) g_window_first = frame;
      g_window.push_back(ms);
      if (frame >= kSkipFrames) g_all.push_back(ms);
+diff --git a/runtime/player/test_calls.cpp b/runtime/player/test_calls.cpp
+index a5bec65..002849c 100644
+--- a/runtime/player/test_calls.cpp
++++ b/runtime/player/test_calls.cpp
+@@ -138,7 +138,7 @@ void run(const Call& c) {
+     }
+     if (c.klass.empty() && c.method == "load-scene") {
+         RWARN("test-calls", "TEST-ONLY scene load (RADICAL_TEST_CALLS): %s", c.source.c_str());
+-        player::load_scene_runtime(std::string(), c.args[0].i, 0);
++        player::load_scene_runtime(std::string(), c.args[0].i, c.args[1].i);
+         return;
+     }
+     size_t dot = c.klass.rfind('.');
+@@ -396,17 +396,18 @@ void init(const std::string& work_dir, const std::string& sandbox_dir) {
+         }
+         if (tok.empty()) continue;
+         long frame = -1;
+-        if (tok.size() == 4 && tok[0] == "frame" && tok[2] == "load-scene" && parse_int(tok[1], 0, 1L << 30, frame)) {
+-            // The engine's own scene load (LoadSceneMode.Single) of a build scene, not a game method: no allowlist.
++        if ((tok.size() == 4 || (tok.size() == 5 && tok[4] == "additive")) && tok[0] == "frame" && tok[2] == "load-scene" && parse_int(tok[1], 0, 1L << 30, frame)) {
++            // The engine's own scene load (LoadSceneMode.Single, or Additive) of a build or bundle scene, not a game method: no allowlist.
+             long index = -1;
+-            if (!parse_int(tok[3], 0, 1L << 16, index)) {
+-                fail("expected 'frame <n> load-scene <build index>'");
++            if (!parse_int(tok[3], 0, 1L << 24, index)) {
++                fail("expected 'frame <n> load-scene <build index> [additive]'");
+                 continue;
+             }
+             Call c;
+             c.line = line_no;
+             c.method = "load-scene";
+             c.args.push_back({'i', int32_t(index), 0});
++            c.args.push_back({'i', tok.size() == 5 ? 1 : 0, 0});
+             c.source = "load-scene " + tok[3] + " at frame " + tok[1];
+             g_calls.emplace(int(frame), c);
+             continue;
 diff --git a/runtime/player/timing.cpp b/runtime/player/timing.cpp
 index b886a08..0e27438 100644
 --- a/runtime/player/timing.cpp

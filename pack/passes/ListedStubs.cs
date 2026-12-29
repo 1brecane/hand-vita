@@ -25,7 +25,7 @@ static class ListedStubs
             }
         }
         return n + CoachTries(module, log) + MouseWhenPresent(module, log) + CoachStops(module, log) + OneLanguage(module, log) + SaveIndex(module, log) + Listeners(module, log)
-            + DelayedActions(module, log) + TextScratch(module, log);
+            + DelayedActions(module, log) + TextScratch(module, log) + UnusedShops(module, log);
     }
 
     // The tutorial's coach draws a line at random until it finds one he hasn't said, up to 500 times in one frame. Once
@@ -237,6 +237,87 @@ static class ListedStubs
         foreach (var i in adds) { i.OpCode = Mono.Cecil.Cil.OpCodes.Call; i.Operand = keep; }
         log.Add("DELAYED actions: 32 kept in " + type.FullName);
         return adds.Count;
+    }
+
+    // The shops' level descriptors list, among what to load before the scene, the prefabs of two whole shops of 13,000 objects
+    // each. The scene has its own copy, and nothing in the game's scenes or code names those prefabs: they were for a spawner
+    // that is gone. On the Vita entering the shop took 3 s and 26,000 objects more, and ran out of memory. They leave the lists
+    // when a descriptor has been read.
+    static int UnusedShops(ModuleDefinition module, List<string> log)
+    {
+        TypeDefinition type = AssemblyRefs.AllTypes(module.Types).FirstOrDefault(t => t.FullName == "LevelDescriptor");
+        if (type == null) return 0;
+        FieldDefinition pool = type.Fields.First(f => f.Name == "toPrepool"), dynamic = type.Fields.First(f => f.Name == "toLoadDynamic");
+        TypeDefinition asset = ((GenericInstanceType)pool.FieldType).GenericArguments[0].Resolve(), instance = ((GenericInstanceType)dynamic.FieldType).GenericArguments[0].Resolve();
+        FieldDefinition reference = asset.Fields.First(f => f.Name == "asset"), held = instance.Fields.First(f => f.Name == "asset");
+        TypeDefinition odin = type;
+        while (odin.FullName != "Sirenix.OdinInspector.SerializedScriptableObject") odin = odin.BaseType.Resolve();
+        MethodReference parent = module.ImportReference(odin.Methods.First(x => x.Name == "OnAfterDeserialize" && x.Parameters.Count == 0));
+        TypeDefinition address = reference.FieldType.Resolve();
+        while (address.Name != "AssetReference") address = address.BaseType.Resolve();
+        MethodReference guid = module.ImportReference(address.Methods.First(x => x.Name == "get_AssetGUID"));
+        MethodReference equal = new MethodReference("op_Equality", module.TypeSystem.Boolean, module.TypeSystem.String);
+        equal.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+        equal.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+
+        // static bool RadicalUnused(MagicAsset a) { return a != null && a.asset != null && (a.asset.AssetGUID == "..." || a.asset.AssetGUID == "..."); }
+        var unused = new MethodDefinition("RadicalUnused", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig, module.TypeSystem.Boolean);
+        unused.Parameters.Add(new ParameterDefinition("a", ParameterAttributes.None, asset));
+        var il = unused.Body.GetILProcessor();
+        var no = il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_0);
+        var yes = il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Brfalse, no);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Ldfld, reference); il.Emit(Mono.Cecil.Cil.OpCodes.Brfalse, no);
+        foreach (string id in new[] { "7d6d2a8389b049448aab04766ea3f090", "393c037bfd387724291dd3c707eae77a" })  // InGameShop, InGameShop_V2
+        {
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Ldfld, reference); il.Emit(Mono.Cecil.Cil.OpCodes.Callvirt, guid);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldstr, id); il.Emit(Mono.Cecil.Cil.OpCodes.Call, equal); il.Emit(Mono.Cecil.Cil.OpCodes.Brtrue, yes);
+        }
+        il.Append(no); il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        il.Append(yes); il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        type.Methods.Add(unused);
+
+        // protected override void OnAfterDeserialize()
+        // { base.OnAfterDeserialize(); for each of the two lists: if (list != null) for (int i = list.Count - 1; i >= 0; i--) if (RadicalUnused(list[i])) list.RemoveAt(i); }
+        var after = new MethodDefinition("OnAfterDeserialize", MethodAttributes.Family | MethodAttributes.Virtual | MethodAttributes.HideBySig, module.TypeSystem.Void);
+        after.Body.InitLocals = true;
+        after.Body.Variables.Add(new Mono.Cecil.Cil.VariableDefinition(module.TypeSystem.Int32));
+        il = after.Body.GetILProcessor();
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Call, parent);
+        foreach (FieldDefinition list in new[] { pool, dynamic })
+        {
+            var made = (GenericInstanceType)list.FieldType;
+            var count = new MethodReference("get_Count", module.TypeSystem.Int32, made) { HasThis = true };
+            var item = new MethodReference("get_Item", made.ElementType.GenericParameters[0], made) { HasThis = true };
+            item.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
+            var remove = new MethodReference("RemoveAt", module.TypeSystem.Void, made) { HasThis = true };
+            remove.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
+            var next = il.Create(Mono.Cecil.Cil.OpCodes.Nop);
+            var step = il.Create(Mono.Cecil.Cil.OpCodes.Ldloc_0);
+            var test = il.Create(Mono.Cecil.Cil.OpCodes.Ldloc_0);
+            var body = il.Create(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Ldfld, list); il.Emit(Mono.Cecil.Cil.OpCodes.Brfalse, next);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Ldfld, list); il.Emit(Mono.Cecil.Cil.OpCodes.Callvirt, count);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_1); il.Emit(Mono.Cecil.Cil.OpCodes.Sub); il.Emit(Mono.Cecil.Cil.OpCodes.Stloc_0);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Br, test);
+            il.Append(body); il.Emit(Mono.Cecil.Cil.OpCodes.Ldfld, list); il.Emit(Mono.Cecil.Cil.OpCodes.Ldloc_0); il.Emit(Mono.Cecil.Cil.OpCodes.Callvirt, item);
+            if (list == dynamic)
+            {
+                var has = il.Create(Mono.Cecil.Cil.OpCodes.Ldfld, held);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Dup); il.Emit(Mono.Cecil.Cil.OpCodes.Brtrue, has);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Pop); il.Emit(Mono.Cecil.Cil.OpCodes.Br, step);
+                il.Append(has);
+            }
+            il.Emit(Mono.Cecil.Cil.OpCodes.Call, unused); il.Emit(Mono.Cecil.Cil.OpCodes.Brfalse, step);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0); il.Emit(Mono.Cecil.Cil.OpCodes.Ldfld, list); il.Emit(Mono.Cecil.Cil.OpCodes.Ldloc_0); il.Emit(Mono.Cecil.Cil.OpCodes.Callvirt, remove);
+            il.Append(step); il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_1); il.Emit(Mono.Cecil.Cil.OpCodes.Sub); il.Emit(Mono.Cecil.Cil.OpCodes.Stloc_0);
+            il.Append(test); il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_0); il.Emit(Mono.Cecil.Cil.OpCodes.Bge, body);
+            il.Append(next);
+        }
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        type.Methods.Add(after);
+        log.Add("SHOPS unused prefabs left out of " + type.FullName);
+        return 1;
     }
 
     // Puts `code` before `at`, where the branches to `at` made before now lead to it.
