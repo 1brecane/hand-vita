@@ -23,7 +23,7 @@ index caeec64..7382010 100644
  | `RADICAL_TEXTURE_SUBST_VERIFY` | on open | Overrides per-texture stored-byte SHA-256 verification when loading from a texture substitution pack (`open_for_data`). Default is off for bound packs (staged data carrying `radical-textures.required`, whose manifest SHA-256 and container sizes are verified at open) and on for unbound packs. Set to `1` to force per-texture stored-byte SHA-256 checks on bound packs, or `0` to skip them on unbound packs. | `runtime/render/texture_subst.cpp` (`open_for_data`) |
  | `RADICAL_SHADER_PREWARM_POSTFX` | once | Skips post-process shader discovery and warm-up during scene loading. The renderer stops preallocating post-effect render textures and releases temporary targets after more than 15 idle frames (`trim_temporary_pool`). On Vita it also disables lazy shader program layout. | `runtime/render/shader.cpp` (`shader_prewarm_postfx_enabled`) |
 diff --git a/docs/run-harness.md b/docs/run-harness.md
-index eefd0bf..607ab9e 100644
+index eefd0bf..ea6123c 100644
 --- a/docs/run-harness.md
 +++ b/docs/run-harness.md
 @@ -33,6 +33,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
@@ -34,7 +34,7 @@ index eefd0bf..607ab9e 100644
  | `RADICAL_SKIN_POSE_EPS=<float>` | opt-in bone-pose change tolerance for `SkinnedMeshRenderer` CPU skinning cache reuse (default `0.0` = exact `memcmp`) | `runtime/render/skinning.cpp` |
  | `RADICAL_AUDIO_RATE=<hz>` | overrides the mixer sample rate (`8000..192000` Hz) where the output does not impose one; on PS Vita, rates `<= 24000` mix at 24 kHz and 2× linear-upsample into the 48 kHz `sceAudioOut` main port | `runtime/audio/audio.cpp`, `runtime/audio/output_vita.cpp` |
  | `RADICAL_AUDIO_REAL_VOICES=<n>` | overrides the `AudioManager` real voice limit (`1..512`; PS Vita caps the default to `min(m_RealVoiceCount, 16)`, running excess voices virtually) | `runtime/audio/audio.cpp` |
-@@ -43,6 +44,13 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -43,6 +44,14 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_LOG_FIELDS=1` | per-MonoBehaviour field dumps (`fields` lines) and the "is not a MonoBehaviour" notes while a scene loads; off by default, since a big scene writes tens of MB | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SCENE_DUMP=1` | one `scene` line per GameObject of a loaded scene (instance id, active, layer, tag, local position, parent, components); off by default | `runtime/assets/scene.cpp` |
  | `RADICAL_LOG_SYNC=1` | writes log lines synchronously instead of through the background writer thread; only needed when chasing an unhandled crash (not needed for normal Vita runs after #332) | `runtime/core/log.cpp` |
@@ -43,12 +43,13 @@ index eefd0bf..607ab9e 100644
 +| `RADICAL_ONE_LANGUAGE=0` | reads I2 Localization's texts in every language even when the game has them in files | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_WINDOWS_PAD_MAPS=0` | reads Rewired's controller maps for every platform, not only Windows' (`WindowsPlayer` only) | `runtime/assets/managed_fields.cpp` |
 +| `RADICAL_NEAR_TEXTURES=<MiB>` | textures of renderers in view or near it are read ahead on another thread, at most this much held at a time; 0 (the default) is off; not together with a first-use list. `RADICAL_NEAR_TEXTURES_RESERVE_MIB` (default 24): the C heap kept free besides | `runtime/render/near_textures.h` |
++| `RADICAL_SCENE_RECLAIM_WAIT=<frames>` | the objects of scenes unloaded within that many frames of each other are reclaimed in one pass, instead of one pass a scene; 0 (the default) is off | `runtime/player/scene.cpp` |
 +| `RADICAL_SCENE_SKIP=<scene>:<path id>:<name>[;...]` | loads the scene without that inactive root GameObject and what is under it | `runtime/assets/scene.cpp` |
 +| `RADICAL_RENDER_TEXTURE_ASSET_HEIGHT=<n>` | a render texture among the game's assets is at most this high, its shape kept | `runtime/render/texture.cpp` |
  | `RADICAL_MEM_LOG=1` | runs the full per-subsystem and per-class `I mem` object walk every 300 frames instead of the O(1) light summary (the full walk always runs at end of run) | `runtime/player/stats.cpp` |
  | `RADICAL_GPU_PROFILE=gpu` or `gpu-split` | On PS Vita, `gpu` logs hardware scene times (`gxm-gpu-profile`). Limit the interval with `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>`. The `gpu-split` mode inserts extra scene boundaries to isolate passes. Measure normal frame times separately with profiling off. | `runtime/gfx/gxm/device_gxm.cpp` |
  | `RADICAL_GPU_PROFILE=1` | enables per-frame GPU/submit profiling and writes `gpu-profile.tsv` beside `frames.tsv`: D3D11 GPU timestamp queries + state/RT counters on PC (#224), and GXM CPU-submit stage/draw counters on PS Vita (#277). On the Vita, `RADICAL_GPU_PROFILE_WINDOW=<first>-<last>` limits the log's CPU-submit summary (per-draw stage times, what draws change, `sceGxmBeginScene`/`sceGxmEndScene` per scene) to those frames | `runtime/gfx/d3d11/device_d3d11.cpp`, `runtime/gfx/gxm/device_gxm.cpp`, `runtime/player/stats.cpp` |
-@@ -60,7 +68,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
+@@ -60,7 +69,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
  | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
  | `RADICAL_FIRST_USE_TRACE=<file>` | the first-use trace: what the game loads, the texels it reads, the shader variants it makes and the audio banks it opens after a scene's own objects are in ("First-use lists" below) | `runtime/player/first_use.cpp` |
  | `RADICAL_FIRST_USE=<file>` or `=none` | the first-use list to load with each listed scene; unset, `<data>/radical-first-use.txt` when the data folder has one; `none` or `0` turns it off | `runtime/player/first_use.cpp` |
@@ -7687,7 +7688,7 @@ index 41f7dc0..e165afe 100644
  
  // ---- The trace -------------------------------------------------------------------------------------------------
 diff --git a/runtime/player/player.cpp b/runtime/player/player.cpp
-index 5db5eb2..9cb25d8 100644
+index 5db5eb2..a6c1b36 100644
 --- a/runtime/player/player.cpp
 +++ b/runtime/player/player.cpp
 @@ -50,6 +50,7 @@
@@ -7790,7 +7791,7 @@ index 5db5eb2..9cb25d8 100644
          std::vector<int32_t> tree_ids;
          std::vector<MonoBehaviour*> scripts_in_tree;
          tree_ids.reserve(tree.size());
-@@ -4347,6 +4391,30 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4347,6 +4391,31 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          return stats;
      }
      if (g_unloading_unused) return stats;
@@ -7811,6 +7812,7 @@ index 5db5eb2..9cb25d8 100644
 +            return stats;
 +        }
 +    }
++    reclaim_unloaded_scenes(true);
 +    struct Done {
 +        ~Done() {
 +            last_epoch = object_retire_epoch();
@@ -7821,7 +7823,7 @@ index 5db5eb2..9cb25d8 100644
      g_unloading_unused = true;
      struct Guard {
          ~Guard() { g_unloading_unused = false; }
-@@ -4363,6 +4431,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4363,6 +4432,13 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          t_stage = now;
      };
  
@@ -7835,7 +7837,7 @@ index 5db5eb2..9cb25d8 100644
      // Snapshot all live objects once and classify into unconditional roots vs unload candidates.
      std::vector<Object*> all;
      {
-@@ -4371,12 +4446,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4371,12 +4447,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          for (Object* o : snap)
              if (!o->destroying && !o->destroyed) all.push_back(o);
      }
@@ -7849,7 +7851,7 @@ index 5db5eb2..9cb25d8 100644
      static const bool slot_marks = env_switch("RADICAL_UNLOAD_SLOT_MARKS", true);
      uint32_t slot_end = 0;
      std::vector<Object*> by_slot;
-@@ -4399,8 +4469,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4399,8 +4470,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
  
      std::vector<Object*> candidates;
      std::vector<Object*> work;
@@ -7858,7 +7860,7 @@ index 5db5eb2..9cb25d8 100644
  
      auto mark_alive = [&](Object* target) {
          if (!target || target->destroying || target->destroyed) return;
-@@ -4470,6 +4538,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4470,6 +4539,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          }
      }
  
@@ -7866,7 +7868,7 @@ index 5db5eb2..9cb25d8 100644
      if (candidates.empty()) {
          gc::collect_at_transition(where ? where : "UnloadUnusedAssets");
          return stats;
-@@ -4675,7 +4744,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
+@@ -4675,7 +4745,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
           "%zu prefab, %zu other), kept %zu in %.2f ms%s (%zu objects; classify %.1f, mark %.1f, gc %.1f, retire %.1f ms)",
           where ? where : "script", stats.unloaded, stats.textures, stats.sprites, stats.materials, stats.meshes,
           stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
@@ -7875,7 +7877,7 @@ index 5db5eb2..9cb25d8 100644
      return stats;
  }
  
-@@ -5390,6 +5459,35 @@ int run(const Options& options) {
+@@ -5390,6 +5460,35 @@ int run(const Options& options) {
              player_loop::run_to(player_loop::Native::FinishFrameRendering);
              render_cameras(where);
          }
@@ -7911,7 +7913,15 @@ index 5db5eb2..9cb25d8 100644
          player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
          {
              static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
-@@ -5464,7 +5562,9 @@ int run(const Options& options) {
+@@ -5413,6 +5512,7 @@ int run(const Options& options) {
+         {
+             static profile::Counter* const graveyard = profile::counter("player: graveyard");
+             profile::Scope timed(graveyard);
++            reclaim_unloaded_scenes(false);
+             flush_graveyard_and_prune_ticks();
+         }
+         gc::frame_slice(timing::frame_work_seconds(), steps);  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
+@@ -5464,7 +5564,9 @@ int run(const Options& options) {
  #ifdef RADICAL_PHYSICS3D
      physics3d::shutdown();
  #endif
@@ -7922,7 +7932,7 @@ index 5db5eb2..9cb25d8 100644
      state_hash::shutdown();
      render::draw_log::shutdown();
 diff --git a/runtime/player/player.h b/runtime/player/player.h
-index 9d4501d..fdbef48 100644
+index 9d4501d..2d9e906 100644
 --- a/runtime/player/player.h
 +++ b/runtime/player/player.h
 @@ -213,9 +213,11 @@ struct SceneRecord {
@@ -7948,6 +7958,15 @@ index 9d4501d..fdbef48 100644
  intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_index, int32_t load_mode,
                                  bool must_complete_next_frame);
  // Unloads now (SceneManager.UnloadScene). A nested unload of a scene already unloading does nothing.
+@@ -242,6 +245,8 @@ std::vector<GameObject*> scene_root_game_objects(int32_t handle);
+ // shaders and textures. Doomed objects are never roots. Managed fields are not scanned: the unload keeps every object
+ // managed code has seen.
+ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed);
++// Frees the objects of unloaded scenes' files kept back by RADICAL_SCENE_RECLAIM_WAIT: `now`, or once it is time.
++void reclaim_unloaded_scenes(bool now);
+ struct UnloadUnusedAssetsStats {
+     size_t unloaded = 0;
+     size_t kept = 0;
 diff --git a/runtime/player/player_loop.cpp b/runtime/player/player_loop.cpp
 index cb7380e..524bcfd 100644
 --- a/runtime/player/player_loop.cpp
@@ -8048,10 +8067,18 @@ index 7c2df9a..5a116f2 100644
  }
  
 diff --git a/runtime/player/scene.cpp b/runtime/player/scene.cpp
-index 356bc75..44a55cb 100644
+index 356bc75..9538d25 100644
 --- a/runtime/player/scene.cpp
 +++ b/runtime/player/scene.cpp
-@@ -35,6 +35,7 @@
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <utility>
+ #include <vector>
+ 
+ #include "assets/assets.h"
+@@ -35,6 +36,7 @@
  #include "scripting/il2cpp_api.h"
  #include "scripting/managed.h"
  #include "core/mutex.h"
@@ -8059,7 +8086,7 @@ index 356bc75..44a55cb 100644
  
  namespace radical::player {
  
-@@ -65,7 +66,7 @@ struct AsyncOpState {
+@@ -65,7 +67,7 @@ struct AsyncOpState {
      std::string scene_name_or_path;
      int32_t scene_build_index = -1;
      int32_t scene_load_mode = 0;
@@ -8068,7 +8095,7 @@ index 356bc75..44a55cb 100644
      bool must_complete_next_frame = false;
  };
  
-@@ -186,7 +187,7 @@ void tick_async_scene_ops(const std::string& where, bool startup) {
+@@ -186,7 +188,7 @@ void tick_async_scene_ops(const std::string& where, bool startup) {
              handle = op->scene_handle;
          }
          g_pending_scene_ops.pop_front();
@@ -8077,7 +8104,7 @@ index 356bc75..44a55cb 100644
          else if (kind == SceneOpKind::Unload) unload_scene_runtime(handle);
          {
              std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-@@ -246,7 +247,7 @@ void fire_active_scene_changed_event(int32_t prev_handle, int32_t next_handle);
+@@ -246,7 +248,7 @@ void fire_active_scene_changed_event(int32_t prev_handle, int32_t next_handle);
  bool scene_is_loaded(int32_t handle) {
      if (handle <= 0 || g_unloading_scenes.count(handle)) return false;
      for (const SceneRecord& s : g_scenes)
@@ -8086,7 +8113,7 @@ index 356bc75..44a55cb 100644
      return false;
  }
  
-@@ -325,6 +326,10 @@ int32_t resolve_build_index(const std::string& name_or_path, int32_t build_index
+@@ -325,6 +327,10 @@ int32_t resolve_build_index(const std::string& name_or_path, int32_t build_index
          if (no_ext == want) return int32_t(i);
          if (no_ext.size() > 7 && no_ext.compare(0, 7, "assets/") == 0 && no_ext.substr(7) == want) return int32_t(i);
      }
@@ -8097,7 +8124,7 @@ index 356bc75..44a55cb 100644
      return -1;
  }
  
-@@ -415,6 +420,10 @@ void dont_destroy_on_load(Object* obj) {
+@@ -415,6 +421,10 @@ void dont_destroy_on_load(Object* obj) {
  
  int32_t scene_count() { return int32_t(g_scenes.size()); }
  
@@ -8108,7 +8135,80 @@ index 356bc75..44a55cb 100644
  int32_t active_scene_handle() { return g_active_scene_handle; }
  
  // The scenes whose sceneUnloaded is being sent (an unload inside a handler nests): their records are gone from
-@@ -561,7 +570,7 @@ bool unload_scene_runtime(int32_t handle) {
+@@ -511,13 +521,9 @@ namespace {
+ // still_referenced_scene_objects() finds the native holders. Anything a script has touched (wrapped), embedded
+ // ScriptableObjects included, is kept until an UnloadUnusedAssets implementation reclaims it. A component still
+ // attached to a GameObject (one that survived the unload) is never reclaimed here.
+-void reclaim_scene_standalone(int32_t handle) {
++void reclaim_standalone_ids(const std::vector<int32_t>& ids, int32_t handle, size_t scenes) {
+     static profile::Counter* const c_reclaim = profile::counter("scene: reclaim_standalone");
+     profile::Scope prof_reclaim(c_reclaim);
+-    auto it = g_scene_standalone_ids.find(handle);
+-    if (it == g_scene_standalone_ids.end()) return;
+-    std::vector<int32_t> ids = std::move(it->second);
+-    g_scene_standalone_ids.erase(it);
+     std::vector<Object*> doomed;
+     size_t wrapped = 0;
+     for (int32_t id : ids) {
+@@ -540,12 +546,55 @@ void reclaim_scene_standalone(int32_t handle) {
+     for (int32_t id : to_destroy)
+         if (Object* o = find_object(id)) destroy_immediate(o);
+     RLOG("scene",
+-         "UnloadScene(%d): reclaimed %zu objects of the scene file, kept %zu still referenced and %zu seen by scripts",
+-         handle, to_destroy.size(), doomed.size() - to_destroy.size(), wrapped);
++         "UnloadScene(%d): reclaimed %zu objects of %s, kept %zu still referenced and %zu seen by scripts",
++         handle, to_destroy.size(),
++         scenes > 1 ? (std::to_string(scenes) + " scenes' files").c_str() : "the scene file",
++         doomed.size() - to_destroy.size(), wrapped);
++}
++
++// Finding what still holds a scene's objects goes through every live object, however few the scene had: 85 ms on the
++// PS Vita. A game that leaves a level of a dozen additive rooms, one room unloaded a frame, paid that for each.
++// RADICAL_SCENE_RECLAIM_WAIT=n: a scene's objects are reclaimed once n frames have gone without another unload, all
++// together, or before the next scene loads or the next UnloadUnusedAssets. 0 (the default): with each scene.
++std::vector<int32_t> g_reclaim_waiting;
++size_t g_reclaim_scenes = 0;
++int32_t g_reclaim_handle = 0;
++int64_t g_reclaim_frame = 0;
++
++int reclaim_wait() {
++    static const int n = [] {
++        const char* e = std::getenv("RADICAL_SCENE_RECLAIM_WAIT");
++        return e && *e ? std::clamp(std::atoi(e), 0, 600) : 0;
++    }();
++    return n;
++}
++
++void reclaim_scene_standalone(int32_t handle) {
++    auto it = g_scene_standalone_ids.find(handle);
++    if (it == g_scene_standalone_ids.end()) return;
++    std::vector<int32_t> ids = std::move(it->second);
++    g_scene_standalone_ids.erase(it);
++    if (!reclaim_wait()) {
++        reclaim_standalone_ids(ids, handle, 1);
++        return;
++    }
++    g_reclaim_waiting.insert(g_reclaim_waiting.end(), ids.begin(), ids.end());
++    g_reclaim_scenes++;
++    g_reclaim_handle = handle;
++    g_reclaim_frame = state.frame_count;
+ }
+ 
+ }  // namespace
+ 
++void reclaim_unloaded_scenes(bool now) {
++    if (g_reclaim_waiting.empty()) return;
++    if (!now && state.frame_count - g_reclaim_frame < reclaim_wait()) return;
++    const std::vector<int32_t> ids = std::move(g_reclaim_waiting);
++    g_reclaim_waiting.clear();
++    const size_t scenes = std::exchange(g_reclaim_scenes, 0);
++    reclaim_standalone_ids(ids, g_reclaim_handle, scenes);
++}
++
+ std::string scene_load_log_line(int32_t build_index, const std::string& name, int32_t load_mode, int32_t handle,
+                                 size_t game_objects, size_t scripts, int64_t frame) {
+     char head[96];
+@@ -561,7 +610,7 @@ bool unload_scene_runtime(int32_t handle) {
      static profile::Counter* const c_unload = profile::counter("scene: unload");
      profile::Scope prof_unload(c_unload);
      auto it = std::find_if(g_scenes.begin(), g_scenes.end(), [&](const SceneRecord& s) { return s.handle == handle; });
@@ -8117,7 +8217,7 @@ index 356bc75..44a55cb 100644
      // Re-entrant unload of the same scene (from its OnDisable/OnDestroy) is a no-op: one sceneUnloaded.
      if (!g_unloading_scenes.insert(handle).second) return false;
      SceneOpScope scope;
-@@ -665,7 +674,7 @@ namespace {
+@@ -665,7 +714,7 @@ namespace {
  
  // A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
  // an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
@@ -8126,7 +8226,7 @@ index 356bc75..44a55cb 100644
                         const std::function<bool(assets::LoadedScene&)>& fill,
                         const std::function<void(int32_t)>& after_awake) {
      SceneOpScope scope;
-@@ -674,7 +683,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
+@@ -674,27 +723,38 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
      if (load_mode == 0) {
          // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
          std::vector<int32_t> to_unload;
@@ -8136,7 +8236,10 @@ index 356bc75..44a55cb 100644
          for (int32_t h : to_unload) unload_scene_runtime(h);
          render::reset_lightmaps();
          unloaded_single_scenes = !to_unload.empty();
-@@ -684,17 +694,26 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
+     }
++    reclaim_unloaded_scenes(true);
+     if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
+         first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[size_t(idx)]));
      assets::LoadedScene loaded;
      if (!fill(loaded)) {
          RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
@@ -8166,7 +8269,7 @@ index 356bc75..44a55cb 100644
      for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
      record_scene_standalone(rec.handle, loaded.standalone_objects, loaded.game_objects);
  #ifdef RADICAL_NAVMESH
-@@ -736,14 +755,14 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
+@@ -736,14 +796,14 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
  
  }  // namespace
  
@@ -8183,7 +8286,7 @@ index 356bc75..44a55cb 100644
      // The scene's first-use list (player/first_use.h): loaded now, in the frame that is already the load's hitch.
      if (const SceneRecord* rec = handle > 0 ? find_scene(handle) : nullptr) first_use::scene_load_end(handle, rec->name);
      return handle;
-@@ -757,7 +776,7 @@ int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
+@@ -757,7 +817,7 @@ int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
                              const std::function<void(std::vector<GameObject*>&, std::vector<Object*>&)>& populate,
                              void (*on_awake)(int32_t handle)) {
      return run_scene_load(
@@ -8192,7 +8295,7 @@ index 356bc75..44a55cb 100644
          [&](assets::LoadedScene& loaded) {
              loaded.path = name;
              if (populate) populate(loaded.game_objects, loaded.standalone_objects);
-@@ -799,6 +818,19 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
+@@ -799,6 +859,19 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
      op->scene_build_index = idx;
      op->scene_load_mode = load_mode;
      op->must_complete_next_frame = must_complete_next_frame;
