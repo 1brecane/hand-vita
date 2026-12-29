@@ -25,10 +25,10 @@ public class JumpProbe : MonoBehaviour
         {
             pressed = -1f;
             if (now < nextSearch) return;
-            nextSearch = now + 2f;
-            foreach (UserControllableSimple u in FindObjectsOfType<UserControllableSimple>())
+            nextSearch = now + 0.5f;
+            foreach (UserControllableSimple u in PlayerSpawner.SpawnedPlayers)     // no search among all the objects
             {
-                if (u.PlayerInput == null) continue;
+                if (u == null || u.PlayerInput == null) continue;
                 jump = u.transform.root.GetComponentInChildren<ClassicJumpHandler>();
                 if (jump != null) { player = u; break; }
             }
