@@ -179,10 +179,19 @@ index 4717b60..319e93b 100644
    list(APPEND _VPK_PACK_ARGS -a "${_G}/cg-jobs.bin=cg-jobs.bin")
    list(APPEND _VPK_RESOURCES "${_G}/cg-jobs.bin")
 diff --git a/hosts/vita/game_main.cpp b/hosts/vita/game_main.cpp
-index f737f9d..ede9fcb 100644
+index f737f9d..0cdaecb 100644
 --- a/hosts/vita/game_main.cpp
 +++ b/hosts/vita/game_main.cpp
-@@ -110,6 +110,7 @@
+@@ -73,6 +73,8 @@
+ // as docs/plan.md says; a run with save_root / RADICAL_SAVE_ROOT saves to <save_root>/<product>, and a run with
+ // RADICAL_TEST_CALLS saves to <out>/sandbox/<product>, the harness's sandbox.
+ //
++// RADICAL_KEEP_RUNS=<n> keeps the records of the n launches before this one (previous-<k>-<file>).
++//
+ // Managed code runs on its own pthread with a 4 MiB stack: the kernel's main thread stack is small and fixed, and
+ // every thread must come from the sceKernelCreateThread wrap (runtime/dn2cpp/gc/vita_platform.inc), the program's
+ // only one, so the collector can stop it.
+@@ -110,6 +112,7 @@
  
  #include "assets/assets.h"
  #include "assets/settings.h"
@@ -190,7 +199,7 @@ index f737f9d..ede9fcb 100644
  #include "core/data_pack_check.h"
  #include "core/kernel_objects.h"
  #include "core/log.h"
-@@ -134,6 +135,7 @@
+@@ -134,6 +137,7 @@
  #include "scripting/icalls.h"
  #include "scripting/il2cpp_api.h"
  #include "scripting/managed.h"
@@ -198,7 +207,7 @@ index f737f9d..ede9fcb 100644
  #include "serialize/block_cache.h"
  
  using namespace radical;
-@@ -175,6 +177,8 @@ extern char __start_dn2cpp_roots;
+@@ -175,6 +179,8 @@ extern char __start_dn2cpp_roots;
  extern char __stop_dn2cpp_roots;
  }
  
@@ -207,7 +216,7 @@ index f737f9d..ede9fcb 100644
  namespace {
  
  struct Config {
-@@ -342,6 +346,96 @@ size_t vita_free_heap_bytes() {
+@@ -342,6 +348,96 @@ size_t vita_free_heap_bytes() {
      return size_t(platform::c_heap_free_bytes());
  }
  
@@ -304,7 +313,7 @@ index f737f9d..ede9fcb 100644
  // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
  void log_memory(const char* when) {
      SceKernelFreeMemorySizeInfo fm;
-@@ -354,16 +448,21 @@ void log_memory(const char* when) {
+@@ -354,16 +450,21 @@ void log_memory(const char* when) {
          free_phycont = gfx::gxm::clamp_kernel_free_bytes(uint32_t(fm.size_phycont));
      }
      struct mallinfo mi = mallinfo();
@@ -328,7 +337,7 @@ index f737f9d..ede9fcb 100644
  // GC collections, timed from Boehm's collection events. The runtime registers its own callback (dn2cpp_gc.cpp), so
  // ours chains to it. What the events show depends on the GC's mode:
  // - A GC that stops the world (no write barriers) runs each collection whole, from GC_EVENT_START to GC_EVENT_END: the
-@@ -799,7 +898,7 @@ void check_stall() {
+@@ -799,7 +900,7 @@ void check_stall() {
      const uint64_t since = now - begun;
      if (since < uint64_t(g_stall_seconds * 1e6)) return;
      if (frame != reported_frame) reported_frame = frame, reports = 0, busy_ticks = 0;
@@ -337,7 +346,7 @@ index f737f9d..ede9fcb 100644
      const auto in_text = [](uint32_t a) { return a >= g_text_base && a < g_text_base + g_text_size; };
      const auto off = [&](uint32_t a) { return in_text(a) ? unsigned(a - g_text_base) : 0u; };
      const auto put = [](int n, const char* fmt, auto... args) {  // snprintf into text[n..], n stays within it
-@@ -897,6 +996,7 @@ void watch_resume() {
+@@ -897,6 +998,7 @@ void watch_resume() {
      while (!g_resume_stop.load(std::memory_order_acquire)) {
          sceKernelDelayThreadCB(50 * 1000);
          if (g_resume_stop.load(std::memory_order_acquire)) break;
@@ -345,7 +354,7 @@ index f737f9d..ede9fcb 100644
          if (++ticks < 10) continue;
          ticks = 0;
          check_stall();
-@@ -1287,6 +1387,10 @@ void on_new_failed() {
+@@ -1287,6 +1389,10 @@ void on_new_failed() {
                      unsigned(freed >> 10));
          return;
      }
@@ -356,7 +365,7 @@ index f737f9d..ede9fcb 100644
      std::set_new_handler(nullptr);
      g_new_failed.store(true);
      char phase[256];
-@@ -1299,6 +1403,12 @@ void on_new_failed() {
+@@ -1299,6 +1405,12 @@ void on_new_failed() {
      const auto mi = mallinfo();
      RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u)", unsigned(mi.uordblks),
                    unsigned(mi.arena), unsigned(mi.usmblks));
@@ -369,7 +378,7 @@ index f737f9d..ede9fcb 100644
  }
  
  // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
-@@ -1565,6 +1675,13 @@ int run_game() {
+@@ -1565,6 +1677,13 @@ int run_game() {
           player::state.platform);
      serialize::BlockCache::set_initial_blocks(serialize::BlockCache::kVitaStartupBlocks);
      serialize::BlockCache::set_free_heap_probe(vita_free_heap_bytes);
@@ -383,7 +392,7 @@ index f737f9d..ede9fcb 100644
      gfx::gxm::set_cache_dir(g_out + "/shader-cache");
      {
          std::string pre_dir = g_config.shader_cache;
-@@ -1584,6 +1701,11 @@ int run_game() {
+@@ -1584,6 +1703,11 @@ int run_game() {
          }
      }
  
@@ -395,7 +404,7 @@ index f737f9d..ede9fcb 100644
      // The game's Cg programs, before any shader loads (render/program_source.h).
      {
          std::string manifest = g_config.cg_programs;
-@@ -1796,6 +1918,7 @@ int run_game() {
+@@ -1796,6 +1920,7 @@ int run_game() {
          options.report_path = g_report_path;
          rc = player::run(options);
          g_stall_frame.store(-1, std::memory_order_release);  // no more frames: shutting down is not a stall
@@ -403,6 +412,37 @@ index f737f9d..ede9fcb 100644
      }
      log_memory("end");
      gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
+@@ -1859,6 +1984,22 @@ void __wrap_abort(void) {
+     __real_abort();
+ }
+ 
++// RADICAL_KEEP_RUNS=<n> (0-9, default 0): the records of the last n launches stay beside this one's, as
++// previous-<k>-<file>, k = 1 the latest. Without it a launch after a crash overwrites what the crash left.
++static void keep_earlier_runs() {
++    const char* v = std::getenv("RADICAL_KEEP_RUNS");
++    const int keep = v ? std::min(std::max(std::atoi(v), 0), 9) : 0;
++    for (const char* file : {"radical.log", "frames.tsv", "profile-window.tsv"}) {
++        for (int k = keep; k >= 1; --k) {
++            const std::string to = g_out + "/previous-" + std::to_string(k) + "-" + file;
++            const std::string from =
++                k == 1 ? g_out + "/" + file : g_out + "/previous-" + std::to_string(k - 1) + "-" + file;
++            sceIoRemove(to.c_str());  // sceIoRename doesn't replace a file
++            sceIoRename(from.c_str(), to.c_str());  // a launch without this file leaves none
++        }
++    }
++}
++
+ int main() {
+     platform::note_thread(sceKernelGetThreadId());
+     if (!read_config("app0:radical-game.txt", g_config))
+@@ -1886,6 +2027,7 @@ int main() {
+     const char* screen_env = std::getenv("RADICAL_VITA_SCREEN");
+     const bool screen_dropped = !g_has_run_txt && screen_env && *screen_env;
+     if (screen_dropped) unsetenv("RADICAL_VITA_SCREEN");
++    keep_earlier_runs();
+     log_open((g_out + "/radical.log").c_str());
+     if (screen_dropped) RWARN("host", "RADICAL_VITA_SCREEN ignored: it is honoured from run.txt only (test runs)");
+     g_report_path = g_out + "/icall-report.txt";
 diff --git a/hosts/vita/heap.cpp b/hosts/vita/heap.cpp
 index 41a2c1f..901cb19 100644
 --- a/hosts/vita/heap.cpp
