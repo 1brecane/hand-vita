@@ -624,7 +624,7 @@ index e467fed..d0b1824 100644
    runtime/bindings/legacy_animation.cpp
    runtime/animation/animator.cpp
 diff --git a/runtime/animation/animator.cpp b/runtime/animation/animator.cpp
-index 624d281..e7b28db 100644
+index 624d281..bdf283f 100644
 --- a/runtime/animation/animator.cpp
 +++ b/runtime/animation/animator.cpp
 @@ -1,4 +1,5 @@
@@ -633,7 +633,16 @@ index 624d281..e7b28db 100644
  #include <algorithm>
  #include <atomic>
  #include <cassert>
-@@ -1130,7 +1131,99 @@ void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_
+@@ -196,6 +197,8 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
+             rt->data.reset();
+             rt->controller_id = 0;
+             rt->machines.clear();
++            rt->live_states.clear();
++            rt->state_calls.clear();
+             rt->layer_weights.clear();
+             rt->fval.clear();
+             rt->ival.clear();
+@@ -1130,7 +1133,99 @@ void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_
  // `hold` keeps the runtime alive for the whole step, slots are walked by index, and after every managed call the
  // step goes on only while the Animator is alive (find_object: a destroyed one is retired, its memory kept until the
  // frame's flush, core/object.h) and still has this runtime. A nested Update() of the same runtime is ignored.
@@ -734,7 +743,7 @@ index 624d281..e7b28db 100644
                bool runtime_validated = false, uint64_t flush_epoch = 0, uint64_t asset_epoch = 0) {
      if (flush_epoch == 0) flush_epoch = graveyard_flush_epoch();
      if (asset_epoch == 0) asset_epoch = anim_asset_retire_epoch();
-@@ -1165,6 +1258,43 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
+@@ -1165,6 +1260,43 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
      }
      // Every layer has seen this step's triggers: those a transition took are reset now.
      flush_triggers(*rt);
@@ -778,7 +787,7 @@ index 624d281..e7b28db 100644
  
      // CullUpdateTransforms fast path: when off-screen with no root motion and no hold-tracking
      // (all layer-0 states WriteDefaults), nothing written to scene slots is observable, so skip
-@@ -3108,6 +3238,52 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
+@@ -3108,6 +3240,52 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
      return ran_scripts;
  }
  
@@ -831,7 +840,7 @@ index 624d281..e7b28db 100644
  // ---- animation events: SendMessage to the GameObject's scripts ----
  
  enum class ParamKind : uint8_t { None, Float, Int, String, Object, Event, Unsupported };
-@@ -3197,6 +3373,9 @@ Il2CppObject* make_event_object(const ClipData& d, const Event& e, const Animati
+@@ -3197,6 +3375,9 @@ Il2CppObject* make_event_object(const ClipData& d, const Event& e, const Animati
  
  void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id) {
      if (e.function.empty()) return;
@@ -841,7 +850,7 @@ index 624d281..e7b28db 100644
      std::vector<int32_t> scripts;
      for (Component* c : go->components)
          if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
-@@ -3989,6 +4168,37 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
+@@ -3989,6 +4170,37 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
      a->ensure_initialized();
  }
  
@@ -879,7 +888,7 @@ index 624d281..e7b28db 100644
  std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
      std::vector<int32_t> result;
      if (!a || !type) return result;
-@@ -3998,37 +4208,11 @@ std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
+@@ -3998,37 +4210,11 @@ std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
      for (int32_t id : data->behaviour_ids) {
          auto* source = fast_object_cast<MonoBehaviour>(find_object(id));
          if (!source || !managed::is_subclass(source->managed_class.load(), type)) continue;
@@ -922,7 +931,7 @@ index 624d281..e7b28db 100644
      }
      return result;
  }
-@@ -4039,28 +4223,9 @@ bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out) {
+@@ -4039,28 +4225,9 @@ bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out) {
      AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
      if (!rt) return false;
      MachineRuntime* m = machine_rt(*rt, layer);
@@ -953,7 +962,7 @@ index 624d281..e7b28db 100644
  }
  
  bool transition_info(Animator* a, int32_t layer, TransitionInfo* out) {
-@@ -4229,6 +4394,10 @@ bool set_bool(Animator* a, int32_t hash, bool v) {
+@@ -4229,6 +4396,10 @@ bool set_bool(Animator* a, int32_t hash, bool v) {
  bool set_trigger(Animator* a, int32_t hash, bool v) {
      AnimatorRuntime* rt;
      const int32_t i = param_for(a, rt, hash, kParamTrigger, v ? "SetTrigger" : "ResetTrigger");
