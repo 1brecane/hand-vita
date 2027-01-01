@@ -105,7 +105,7 @@ index 06a7af7..8aeb5a4 100644
  // Public Delegate.Remove performs a separate type check and must still throw.
  Dn2CppObject* dn2cpp_delegate_remove_impl(Dn2CppObject* source, Dn2CppObject* value)
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index a5f30a7..463ac34 100644
+index a5f30a7..54780e2 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
 @@ -36,12 +36,13 @@
@@ -141,7 +141,45 @@ index a5f30a7..463ac34 100644
  // Default the collector to Apple self-roots mode (default off): disable Boehm's
  // dynamic-library scanning and register only the runtime image's __DATA as
  // static roots. The Godot hosts call this with 1 before managed init — a
-@@ -5040,10 +5049,16 @@ void* dn2cpp_alloc_atomic(size_t size);
+@@ -4342,6 +4351,37 @@ inline TTo dn2cpp_convert_to_integer_native(TFrom v)
+     return static_cast<TTo>(v);
+ }
+ 
++// An unchecked conv.* of a float in the game's own code, as Mono and IL2CPP compile it
++// for x64: cvttsd2si, which gives the signed minimum for NaN and out-of-range input on
++// every target. Sub-word targets convert to int32 and keep the low bits, uint32 converts
++// to int64 and keeps the low half, uint64 takes its upper half relative to 2^63.
++template <typename TTo, typename TFrom>
++inline TTo dn2cpp_convert_to_integer_x64(TFrom v)
++{
++    static_assert(std::is_integral<TTo>::value && std::is_floating_point<TFrom>::value,
++                  "dn2cpp_convert_to_integer_x64 is float->integer only");
++    constexpr TFrom two63 = static_cast<TFrom>(9223372036854775808.0);
++    if constexpr (sizeof(TTo) < 4 || (sizeof(TTo) == 4 && std::is_signed<TTo>::value))
++    {
++        // float32 has no value between -2^31 - 1 and -2^31, double does and truncates it.
++        const double d = static_cast<double>(v);
++        const int32_t r = (d > -2147483649.0 && d < 2147483648.0) ? static_cast<int32_t>(d) : INT32_MIN;
++        return static_cast<TTo>(r);
++    }
++    else
++    {
++        if constexpr (std::is_unsigned<TTo>::value && sizeof(TTo) == 8)
++        {
++            if (v >= two63)
++            {
++                const TFrom w = v - two63;
++                return static_cast<TTo>(w < two63 ? static_cast<uint64_t>(static_cast<int64_t>(w)) ^ (1ULL << 63) : 0ULL);
++            }
++        }
++        return static_cast<TTo>((v >= -two63 && v < two63) ? static_cast<int64_t>(v) : INT64_MIN);
++    }
++}
++
+ // Native integer CoreLib bodies contain host-width constants. Keep the range
+ // check and both byte orders target-width, without throwing on TryRead failure.
+ template <typename T, bool LittleEndian>
+@@ -5040,10 +5080,16 @@ void* dn2cpp_alloc_atomic(size_t size);
  void* dn2cpp_alloc_pinned(size_t size);
  void dn2cpp_free_pinned(void* p);
  
@@ -162,7 +200,7 @@ index a5f30a7..463ac34 100644
  //
  // Barrier every managed-reference store rather than reasoning about the
  // target's colour: a just-allocated object is not reliably white, since mark
-@@ -5065,24 +5080,19 @@ void dn2cpp_gc_write_ref_barrier(void* heapAddress, const void* referent);
+@@ -5065,24 +5111,19 @@ void dn2cpp_gc_write_ref_barrier(void* heapAddress, const void* referent);
  template <typename T>
  inline void dn2cpp_gc_store_ref(T** slot, T* value)
  {
@@ -193,7 +231,7 @@ index a5f30a7..463ac34 100644
  }
  
  // Reference-bearing bulk moves must use this rather than raw memmove.
-@@ -6503,17 +6513,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
+@@ -6503,17 +6544,17 @@ inline int32_t dn2cpp_threadpool_queue_value(Dn2CppObject* callback, T state)
          dn2cpp_throw_argument_null_param("callBack");
      auto* item = static_cast<Dn2CppThreadPoolValueState<T>*>(
          dn2cpp_alloc(sizeof(Dn2CppThreadPoolValueState<T>)));
@@ -214,7 +252,7 @@ index a5f30a7..463ac34 100644
      return dn2cpp_threadpool_queue(del, nullptr);
  }
  // ThreadPool.UnsafeQueueUserWorkItem(IThreadPoolWorkItem, bool) — fire-and-forget
-@@ -7630,6 +7640,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -7630,6 +7671,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -230,7 +268,7 @@ index a5f30a7..463ac34 100644
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -7638,14 +7657,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -7638,14 +7688,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -251,7 +289,7 @@ index a5f30a7..463ac34 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -8055,7 +8080,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -8055,7 +8111,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -2979,7 +3017,7 @@ index d4593d5..b3b45a5 100644
      /// <see cref="CoreIntrinsics"/> (see <see cref="Compilation.IsBoundedMethod"/>):
      /// each (declaring type full name, method name) pair names a method whose
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
-index 5021680..8ad4425 100644
+index 5021680..d6149e4 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
 @@ -195,7 +195,7 @@ internal sealed partial class MethodCompiler
@@ -2991,7 +3029,31 @@ index 5021680..8ad4425 100644
      {
          if (a.Kind == StackKind.Ref || b.Kind == StackKind.Ref)
          {
-@@ -309,6 +309,14 @@ internal sealed partial class MethodCompiler
+@@ -265,6 +265,14 @@ internal sealed partial class MethodCompiler
+     private static bool IsUnsignedCppInt(string? t) =>
+         t is "uint8_t" or "uint16_t" or "uint32_t" or "uint64_t" or "uintptr_t";
+ 
++    /// <summary>What an unchecked float->integer conversion calls. Framework code expects
++    /// CoreCLR's saturation; the game, its plugins and Unity's modules were made for Mono
++    /// or IL2CPP on x64, where NaN and out-of-range values give cvttsd2si's minimum. A
++    /// loop up to Mathf.CeilToInt(x / 0f) runs no times there, and 2^31 - 1 times with
++    /// saturation.</summary>
++    private string FloatToIntegerHelper => _c.IsUserModule(_module)
++        ? "dn2cpp_convert_to_integer_x64" : "dn2cpp_convert_to_integer_native";
++
+     private void Convert(string cppType, StackKind kind, string castOp)
+     {
+         var a = Pop();
+@@ -276,7 +284,7 @@ internal sealed partial class MethodCompiler
+         // the float-target forms (conv.r4/r8/r.un) keep the plain cast.
+         if (a.Kind == StackKind.R8 && FloatConvIntegerTarget(castOp) is { } target)
+         {
+-            Push(kind, cppType, $"({cppType})dn2cpp_convert_to_integer_native<{target}>({a.Expr})");
++            Push(kind, cppType, $"({cppType}){FloatToIntegerHelper}<{target}>({a.Expr})");
+             return;
+         }
+         // A pointer / managed-reference source narrowed to a sub-64-bit integer (conv.i4/u4/
+@@ -309,6 +317,14 @@ internal sealed partial class MethodCompiler
      private void ConvertWiden(bool unsigned, bool native = false)
      {
          var a = Pop();
@@ -3006,7 +3068,16 @@ index 5021680..8ad4425 100644
          string result = native ? "intptr_t" : "int64_t";
          string target = unsigned ? (native ? "uintptr_t" : "uint64_t") : result;
          // Float source: the same defined saturating semantics as Convert above
-@@ -912,11 +920,11 @@ internal sealed partial class MethodCompiler
+@@ -317,7 +333,7 @@ internal sealed partial class MethodCompiler
+         if (a.Kind == StackKind.R8)
+         {
+             Push(StackKind.I8, result,
+-                $"({result})dn2cpp_convert_to_integer_native<{target}>({a.Expr})");
++                $"({result}){FloatToIntegerHelper}<{target}>({a.Expr})");
+             return;
+         }
+         string source = a.Kind == StackKind.I4 ? (unsigned ? "(uint32_t)" : "(int32_t)")
+@@ -912,11 +928,11 @@ internal sealed partial class MethodCompiler
              ArrRep.Ref => $"{arrT}->data[{i}] = (Dn2CppObject*)({vt})",
              _ => $"*({st}*)({arrT}->data + (size_t){i} * {arrT}->elemSize) = ({st})({vt})",
          };
@@ -3021,7 +3092,7 @@ index 5021680..8ad4425 100644
      }
  
      // ---- element ordering: Array.Sort / Array.BinarySearch / MemoryExtensions.Sort ----
-@@ -1576,9 +1584,9 @@ internal sealed partial class MethodCompiler
+@@ -1576,9 +1592,9 @@ internal sealed partial class MethodCompiler
                  string sp = SpanPtr(Pop(), spanCt);
                  string vt = NewTemp(elemCt);
                  Emit($"{vt} = {Cast(value, elemCt)};");
@@ -3032,7 +3103,7 @@ index 5021680..8ad4425 100644
                  return true;
              }
              case "CopyTo":
-@@ -1626,12 +1634,12 @@ internal sealed partial class MethodCompiler
+@@ -1626,12 +1642,12 @@ internal sealed partial class MethodCompiler
                  };
                  string bt = NewTemp(elemSt + "*");
                  // Compute the base (the N path bounds-checks index 0) only when non-empty.
@@ -3047,7 +3118,7 @@ index 5021680..8ad4425 100644
                  _stack.Add(arr);
                  return true;
              }
-@@ -1907,10 +1915,11 @@ internal sealed partial class MethodCompiler
+@@ -1907,10 +1923,11 @@ internal sealed partial class MethodCompiler
              return;
          }
  
@@ -3061,7 +3132,7 @@ index 5021680..8ad4425 100644
      }
  
      private void EmitLdelema(TypeDesc element, int token, string? expectedElement = null, bool addressCall = false)
-@@ -2037,15 +2046,47 @@ internal sealed partial class MethodCompiler
+@@ -2037,15 +2054,47 @@ internal sealed partial class MethodCompiler
      private void LoadIndirect(string memType, StackKind kind, string stackType)
      {
          var p = Pop();
@@ -3110,7 +3181,7 @@ index 5021680..8ad4425 100644
      }
  
      /// <summary>The C++ type a <c>ldind.ref</c>/<c>stind.ref</c> slot really holds.
-@@ -2097,8 +2138,8 @@ internal sealed partial class MethodCompiler
+@@ -2097,8 +2146,8 @@ internal sealed partial class MethodCompiler
          var val = Pop();
          var p = Pop();
          string slot = RefSlotCppType(p);
@@ -3120,7 +3191,7 @@ index 5021680..8ad4425 100644
      }
  
      /// <summary>The canonical <c>f_method</c> spelling of one delegate position: a
-@@ -2396,8 +2437,8 @@ internal sealed partial class MethodCompiler
+@@ -2396,8 +2445,8 @@ internal sealed partial class MethodCompiler
                      Emit($"dn2cpp_volatile_write_r8((double*)({p}), (double)({v}));"); return;
              }
          }
@@ -3130,7 +3201,7 @@ index 5021680..8ad4425 100644
      }
  
      private void CondBranch(Instruction insn, string op, bool unsigned)
-@@ -2415,7 +2456,61 @@ internal sealed partial class MethodCompiler
+@@ -2415,7 +2464,61 @@ internal sealed partial class MethodCompiler
          _ => "uint32_t",
      };
  
@@ -3193,7 +3264,7 @@ index 5021680..8ad4425 100644
      {
          if (a.Kind == StackKind.Struct || b.Kind == StackKind.Struct)
              throw new NotSupportedException("Arithmetic on struct stack entries is not supported");
-@@ -2428,7 +2523,7 @@ internal sealed partial class MethodCompiler
+@@ -2428,7 +2531,7 @@ internal sealed partial class MethodCompiler
          if (a.Kind == StackKind.Ptr || b.Kind == StackKind.Ptr)
              return (StackKind.I8, "uintptr_t");
          if (a.Kind == StackKind.R8 || b.Kind == StackKind.R8)

@@ -10,6 +10,21 @@ index 41ac5f0..681871c 100644
    radical_add_test(data_pack_check SOURCES tests/core/data_pack_check_test.cpp runtime/core/data_pack_check.cpp)
    radical_add_test(abi SOURCES tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
    radical_add_test(gc_rules SOURCES tests/scripting/gc_rules_test.cpp)
+diff --git a/docs/aot-runtime.md b/docs/aot-runtime.md
+index 1395c65..7448ccb 100644
+--- a/docs/aot-runtime.md
++++ b/docs/aot-runtime.md
+@@ -68,7 +68,9 @@ Unity's Windows player starts Mono's JIT with `-O=-float32` (the string is in `U
+ 
+ The mode is for parity runs on PC against the real game: a lined-up comparison parts on such checks otherwise. It is off by default, the default's generated code is unchanged, and `build.py` refuses it for `--arch armv7` unless `RADICAL_VITA_MONO_FLOATS_MEASURE=1` is set for a cost measurement. The build record names it (`dn2cpp_float_semantics`), and a later stage refuses an il2cpp stage made with another setting. `tests/dn2cpp/float_semantics_test.py` (ctest `float_semantics`) checks it against values measured in a real Unity 6000.0 Mono player.
+ 
+-What the mode leaves alone: an out-of-range or NaN float-to-integer conversion saturates (CoreCLR's rule; Mono on x64 gives `cvttsd2si`'s `INT_MIN`), and the math functions are the C library's (on PC they gave the same bits as Mono's for `Sin`, `Pow`, `Exp`, `Atan2` and `Log`).
++An out-of-range or NaN float-to-integer conversion doesn't depend on the mode: non-framework code gets `cvttsd2si`'s `INT_MIN` on every target, as Mono and IL2CPP give on x64 (`dn2cpp_convert_to_integer_x64`), and the BCL keeps CoreCLR's saturation. A shipped game can rely on it: a loop up to `Mathf.CeilToInt(size / 0f)` runs no times on Windows and 2^31 - 1 times with saturation.
++
++What the mode leaves alone: the math functions are the C library's (on PC they gave the same bits as Mono's for `Sin`, `Pow`, `Exp`, `Atan2` and `Log`).
+ 
+ ## Setup (`dn2cpp` external checkout)
+ 
 diff --git a/docs/engine-switches.md b/docs/engine-switches.md
 index caeec64..7382010 100644
 --- a/docs/engine-switches.md
