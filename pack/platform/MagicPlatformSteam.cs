@@ -23,6 +23,7 @@ public class PlatformManagerSteam : PlatformManager
         singleton.Loader = host.AddComponent<LoaderSteam>();
         host.AddComponent<JumpProbe>();
         host.AddComponent<DamageProbe>();
+        host.AddComponent<TestHelp>();
     }
 
     public override SaverBase MakeSaver(GameObject host)
